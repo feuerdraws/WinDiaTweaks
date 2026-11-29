@@ -9151,6 +9151,40 @@ static void UpdateHiddenToolbar() {
     UpdateCaptionsForToolbar();
 }
 
+// ---- Toolbar color: Sidebar -> the page keeps its rounded top corners.
+// Dia draws the toolbar and the page as one rounded card: the toolbar's top edge gives the card its top
+// corners. With Toolbar color on the strip is see-through, so the page window's own square top corners
+// show. The page window (Dia's Chromium window; the engine already rounds its bottom corners) gets a
+// region with rounded top corners instead. Not with Square corners, which are meant to be square.
+// With Hide toolbar the page's top is at the window's top: it's rounded there, and while the toolbar
+// slides over the page UpdatePageClips cuts the toolbar out of the same rounded shape.
+struct TopRound {
+    HRGN mine = nullptr;  // the shape we last applied (owned copy, for comparing)
+    int w = 0, h = 0, r = 0;
+};
+static thread_local std::map<HWND, TopRound> t_topRound;
+struct RoundKey {
+    int r = 0, w = 0, h = 0;
+    bool operator==(const RoundKey&) const = default;
+};
+static thread_local std::map<HWND, RoundKey> t_pageClipRound;  // the rounding last applied along with the cuts
+static void UpdatePageTopCorners();
+
+static bool TopRoundWanted() { return ToolbarSidebar() && !Engine_TweakOn(L"squareCorners"); }
+
+// The corner radius in pixels for a page window (Dia's 7 DIP), or 0 when the corners stay square.
+static int TopRoundRadius(HWND page) {
+    if (!TopRoundWanted()) return 0;
+    HWND top = GetParent(page);
+    return top ? MulDiv(7, (int)GetDpiForWindow(top), 96) : 0;
+}
+
+// The shape of a page window: the whole window with the top corners rounded. The rounded box is made
+// taller than the window, so its bottom corners fall outside it and the engine's own stay as they are.
+static HRGN RoundedPageRgn(int width, int height, int r) {
+    return CreateRoundRectRgn(0, 0, width + 1, height + 1 + 2 * r, 2 * r, 2 * r);
+}
+
 // ---- Over the page: the page windows' tops cut away under the toolbar.
 // The windows given a region here, with the rects last cut from each (window pixels).
 static thread_local std::map<HWND, std::vector<RECT>> t_pageClips;
@@ -9218,22 +9252,35 @@ static void UpdatePageClips() {
     for (auto it = t_pageClips.begin(); it != t_pageClips.end();) {
         if (!want.count(it->first)) {
             UnclipPage(it->first);
+            t_pageClipRound.erase(it->first);
             it = t_pageClips.erase(it);
         } else
             ++it;
     }
     for (auto& [w, cut] : want) {
+        int rad = TopRoundRadius(w);
+        RECT wr{};
+        GetWindowRect(w, &wr);
+        int width = wr.right - wr.left, height = wr.bottom - wr.top;
+        RoundKey key{rad, rad ? width : 0, rad ? height : 0};
         auto old = t_pageClips.find(w);
-        if (old != t_pageClips.end() && same(old->second, cut)) continue;
+        if (old != t_pageClips.end() && same(old->second, cut) && t_pageClipRound[w] == key) continue;
         if (old == t_pageClips.end()) {
             // A shape someone else gave it (Dia's, or another tweak's): leave that window alone.
             HRGN cur = CreateRectRgn(0, 0, 0, 0);
             bool has = GetWindowRgn(w, cur) != ERROR;
+            // (the rounded corners are ours: this takes them over)
+            if (has)
+                if (auto t = t_topRound.find(w); t != t_topRound.end() && t->second.mine && EqualRgn(cur, t->second.mine)) {
+                    DeleteObject(t->second.mine);
+                    t_topRound.erase(t);
+                    has = false;
+                }
             DeleteObject(cur);
             if (has) continue;
         }
-        // Everything (the window can grow) but the toolbar.
-        HRGN rgn = CreateRectRgn(-32768, -32768, 32767, 32767);
+        // Everything (the window can grow) but the toolbar; the top corners rounded when they should be.
+        HRGN rgn = rad ? RoundedPageRgn(width, height, rad) : CreateRectRgn(-32768, -32768, 32767, 32767);
         for (auto& r : cut) {
             HRGN hole = CreateRectRgnIndirect(&r);
             CombineRgn(rgn, rgn, hole, RGN_DIFF);
@@ -9241,20 +9288,10 @@ static void UpdatePageClips() {
         }
         SetWindowRgn(w, rgn, TRUE);  // the system now owns `rgn`
         t_pageClips[w] = cut;
+        t_pageClipRound[w] = key;
     }
+    UpdatePageTopCorners();  // (the windows with no toolbar over them)
 }
-
-// ---- Toolbar color: Sidebar -> the page keeps its rounded top corners.
-// Dia draws the toolbar and the page as one rounded card: the toolbar's top edge gives the card its top
-// corners. With Toolbar color on the strip is see-through, so the page window's own square top corners
-// show. Give the page window (Dia's Chromium window; the engine already rounds its bottom corners) a
-// region with rounded top corners, so it looks like it does with the toolbar in the site's color.
-// Not with Square corners (they're meant to be square) or Hide toolbar (the page reaches the window top).
-struct TopRound {
-    HRGN mine = nullptr;  // the shape we last applied (owned copy, for comparing)
-    int w = 0, h = 0, r = 0;
-};
-static thread_local std::map<HWND, TopRound> t_topRound;
 
 static void UnroundPage(HWND w, TopRound& st) {
     if (st.mine && IsWindow(w)) {
@@ -9266,10 +9303,10 @@ static void UnroundPage(HWND w, TopRound& st) {
     if (st.mine) DeleteObject(st.mine), st.mine = nullptr;
 }
 
+// The page windows that have no toolbar cut out of them (UpdatePageClips shapes the others).
 static void UpdatePageTopCorners() {
-    bool on = ToolbarSidebar() && !Engine_TweakOn(L"squareCorners") && !Engine_TweakOn(L"hideToolbar");
     std::set<HWND> seen;
-    if (on) {
+    if (TopRoundWanted()) {
         EnumWindows([](HWND top, LPARAM l) -> BOOL {
             auto& seen = *(std::set<HWND>*)l;
             DWORD pid = 0;
@@ -9287,12 +9324,13 @@ static void UpdatePageTopCorners() {
                 wchar_t cls[64]{};
                 RECT wr;
                 if (GetParent(w) != c.top || !IsWindowVisible(w) || !GetClassNameW(w, cls, ARRAYSIZE(cls)) ||
-                    wcscmp(cls, L"Chrome_WidgetWin_1") != 0 || t_tidyMasked.count(w) || !GetWindowRect(w, &wr))
+                    wcscmp(cls, L"Chrome_WidgetWin_1") != 0 || t_tidyMasked.count(w) || t_pageClips.count(w) ||
+                    !GetWindowRect(w, &wr))
                     return TRUE;
                 // A page window, not one of Chromium's popups.
                 if (!FindWindowExW(w, nullptr, L"Chrome_RenderWidgetHostHWND", nullptr)) return TRUE;
                 int width = wr.right - wr.left, height = wr.bottom - wr.top;
-                int r = MulDiv(7, (int)GetDpiForWindow(c.top), 96);  // Dia's corner radius, 7 DIP
+                int r = TopRoundRadius(w);
                 if (r < 1 || width < 4 * r || height < 4 * r) return TRUE;
                 c.seen->insert(w);
                 auto& st = t_topRound[w];
@@ -9305,9 +9343,7 @@ static void UpdatePageTopCorners() {
                     if (st.mine) DeleteObject(st.mine), st.mine = nullptr;
                     return TRUE;
                 }
-                // The whole window, with the top corners rounded: the rounded box is made taller than the
-                // window, so its bottom corners fall outside it and the engine's own stay as they are.
-                HRGN rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1 + 2 * r, 2 * r, 2 * r);
+                HRGN rgn = RoundedPageRgn(width, height, r);
                 HRGN copy = CreateRectRgn(0, 0, 0, 0);
                 CombineRgn(copy, rgn, nullptr, RGN_COPY);
                 SetWindowRgn(w, rgn, TRUE);  // the system now owns `rgn`
@@ -9324,6 +9360,84 @@ static void UpdatePageTopCorners() {
             it = t_topRound.erase(it);
         } else
             ++it;
+    }
+}
+
+// The page windows' rounded corners cut away the corner of whatever is behind them, and that is Dia's
+// own XAML page (New Tab, "Ask anything..."): square corners and its own dark background, in ContentHost.
+// (ContentHost also holds the toolbar's controls, so it can't be clipped as a whole.) The elements under
+// ContentHost that cover exactly the card's rectangle (SharedSurface is Dia's rounded card behind the
+// page) get the card's radius, like Square corners does the other way round; Dia's values are put back
+// when the tweak is off. The corners then show the window's backdrop, the sidebar's color.
+struct CardRounded {
+    winrt::weak_ref<mux::FrameworkElement> el;
+    mux::CornerRadius saved{};
+    bool shape = false;  // a Rectangle: RadiusX/Y
+    double rx = 0, ry = 0;
+};
+static thread_local std::vector<CardRounded> t_cardRound;
+struct CardRect {
+    double x, y, w, h, rad;
+};
+
+static void RoundUnderCard(const mux::DependencyObject& d, const CardRect& c, int depth) {
+    if (!d || depth > 12) return;
+    if (auto fe = d.try_as<mux::FrameworkElement>()) {
+        if (fe.Visibility() == mux::Visibility::Visible && std::abs(fe.ActualWidth() - c.w) <= 1.5 &&
+            std::abs(fe.ActualHeight() - c.h) <= 1.5) {
+            auto at = fe.TransformToVisual(nullptr).TransformPoint({0, 0});
+            if (std::abs(at.X - c.x) <= 1.5 && std::abs(at.Y - c.y) <= 1.5) {
+                if (auto rc = fe.try_as<muxsh::Rectangle>()) {
+                    if (rc.RadiusX() < 1) {
+                        CardRounded s;
+                        s.el = winrt::make_weak(fe), s.shape = true, s.rx = rc.RadiusX(), s.ry = rc.RadiusY();
+                        t_cardRound.push_back(s);
+                        rc.RadiusX(c.rad), rc.RadiusY(c.rad);
+                        Log("card round: %ls '%ls'", winrt::get_class_name(fe).c_str(), fe.Name().c_str());
+                    }
+                } else {
+                    bool ok;
+                    auto r = GetRadius(fe, ok);
+                    if (ok && !SmallRounded(r)) {
+                        CardRounded s;
+                        s.el = winrt::make_weak(fe), s.saved = r;
+                        t_cardRound.push_back(s);
+                        SetRadius(fe, {c.rad, c.rad, c.rad, c.rad});
+                        Log("card round: %ls '%ls'", winrt::get_class_name(fe).c_str(), fe.Name().c_str());
+                    }
+                }
+            }
+        }
+    }
+    int n = muxm::VisualTreeHelper::GetChildrenCount(d);
+    for (int i = 0; i < n; i++) RoundUnderCard(muxm::VisualTreeHelper::GetChild(d, i), c, depth + 1);
+}
+
+static void UpdateCardRound() {
+    if (!TopRoundWanted()) {
+        for (auto& s : t_cardRound)
+            if (auto fe = s.el.get()) {
+                if (s.shape) {
+                    if (auto rc = fe.try_as<muxsh::Rectangle>()) rc.RadiusX(s.rx), rc.RadiusY(s.ry);
+                } else
+                    SetRadius(fe, s.saved);
+            }
+        t_cardRound.clear();
+        return;
+    }
+    t_cardRound.erase(std::remove_if(t_cardRound.begin(), t_cardRound.end(), [](const CardRounded& c) { return !c.el.get(); }),
+                      t_cardRound.end());
+    for (auto h : FindNodes(L"SharedSurface")) {
+        auto surf = Obj<mux::FrameworkElement>(h);
+        if (!surf || surf.ActualWidth() < 1 || surf.ActualHeight() < 1) continue;
+        bool ok;
+        auto cr = GetRadius(surf, ok);
+        double rad = ok ? cr.TopLeft : 0;
+        if (rad < 1) continue;
+        auto at = surf.TransformToVisual(nullptr).TransformPoint({0, 0});
+        CardRect c{at.X, at.Y, surf.ActualWidth(), surf.ActualHeight(), rad};
+        for (auto const& host : PageContentHosts())
+            if (host.XamlRoot() == surf.XamlRoot()) RoundUnderCard(host, c, 0);
     }
 }
 
@@ -9764,6 +9878,7 @@ bool Ui_Tick() {
             UpdateSquareCorners();
             stage = "pageTopCorners";
             UpdatePageTopCorners();
+            UpdateCardRound();
         }
         stage = "downloads";
         UpdateDownloadsPopup();
