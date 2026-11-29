@@ -1339,7 +1339,9 @@ static LONG CALLBACK CrashHandler(EXCEPTION_POINTERS* ep) {
              st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
              fatal ? "crash" : "maybe a crash: access violation", code, GetCurrentThreadId(), GetCurrentProcessId());
     CrashWrite(line);
-    snprintf(line, sizeof(line), "tweaks on: %s\r\n", g_crashTweaks[0] ? g_crashTweaks : "(none)");
+        snprintf(line, sizeof(line), "tweaks on: %s\r\n", g_crashTweaks[0] ? g_crashTweaks : "(none)");
+    CrashWrite(line);
+    Peek_DescribeForCrash(line, sizeof(line));
     CrashWrite(line);
     char where[700];
     if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
