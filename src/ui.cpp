@@ -9244,6 +9244,89 @@ static void UpdatePageClips() {
     }
 }
 
+// ---- Toolbar color: Sidebar -> the page keeps its rounded top corners.
+// Dia draws the toolbar and the page as one rounded card: the toolbar's top edge gives the card its top
+// corners. With Toolbar color on the strip is see-through, so the page window's own square top corners
+// show. Give the page window (Dia's Chromium window; the engine already rounds its bottom corners) a
+// region with rounded top corners, so it looks like it does with the toolbar in the site's color.
+// Not with Square corners (they're meant to be square) or Hide toolbar (the page reaches the window top).
+struct TopRound {
+    HRGN mine = nullptr;  // the shape we last applied (owned copy, for comparing)
+    int w = 0, h = 0, r = 0;
+};
+static thread_local std::map<HWND, TopRound> t_topRound;
+
+static void UnroundPage(HWND w, TopRound& st) {
+    if (st.mine && IsWindow(w)) {
+        HRGN cur = CreateRectRgn(0, 0, 0, 0);
+        bool has = GetWindowRgn(w, cur) != ERROR;
+        if (has && EqualRgn(cur, st.mine)) SetWindowRgn(w, nullptr, TRUE);  // only take back our own shape
+        DeleteObject(cur);
+    }
+    if (st.mine) DeleteObject(st.mine), st.mine = nullptr;
+}
+
+static void UpdatePageTopCorners() {
+    bool on = ToolbarSidebar() && !Engine_TweakOn(L"squareCorners") && !Engine_TweakOn(L"hideToolbar");
+    std::set<HWND> seen;
+    if (on) {
+        EnumWindows([](HWND top, LPARAM l) -> BOOL {
+            auto& seen = *(std::set<HWND>*)l;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(top, &pid);
+            wchar_t cls[64]{};
+            if (pid != GetCurrentProcessId() || !IsWindowVisible(top) || !GetClassNameW(top, cls, ARRAYSIZE(cls)) ||
+                wcscmp(cls, L"WinUIDesktopWin32WindowClass") != 0)
+                return TRUE;
+            struct Ctx {
+                HWND top;
+                std::set<HWND>* seen;
+            } ctx{top, &seen};
+            EnumChildWindows(top, [](HWND w, LPARAM lp) -> BOOL {
+                auto& c = *(Ctx*)lp;
+                wchar_t cls[64]{};
+                RECT wr;
+                if (GetParent(w) != c.top || !IsWindowVisible(w) || !GetClassNameW(w, cls, ARRAYSIZE(cls)) ||
+                    wcscmp(cls, L"Chrome_WidgetWin_1") != 0 || t_tidyMasked.count(w) || !GetWindowRect(w, &wr))
+                    return TRUE;
+                // A page window, not one of Chromium's popups.
+                if (!FindWindowExW(w, nullptr, L"Chrome_RenderWidgetHostHWND", nullptr)) return TRUE;
+                int width = wr.right - wr.left, height = wr.bottom - wr.top;
+                int r = MulDiv(7, (int)GetDpiForWindow(c.top), 96);  // Dia's corner radius, 7 DIP
+                if (r < 1 || width < 4 * r || height < 4 * r) return TRUE;
+                c.seen->insert(w);
+                auto& st = t_topRound[w];
+                HRGN cur = CreateRectRgn(0, 0, 0, 0);
+                bool has = GetWindowRgn(w, cur) != ERROR;
+                bool ours = st.mine && has && EqualRgn(cur, st.mine);
+                DeleteObject(cur);
+                if (ours && st.w == width && st.h == height && st.r == r) return TRUE;  // still right
+                if (!ours && has) {  // a shape someone else gave it (Dia's, Peek's, another tweak's): leave it
+                    if (st.mine) DeleteObject(st.mine), st.mine = nullptr;
+                    return TRUE;
+                }
+                // The whole window, with the top corners rounded: the rounded box is made taller than the
+                // window, so its bottom corners fall outside it and the engine's own stay as they are.
+                HRGN rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1 + 2 * r, 2 * r, 2 * r);
+                HRGN copy = CreateRectRgn(0, 0, 0, 0);
+                CombineRgn(copy, rgn, nullptr, RGN_COPY);
+                SetWindowRgn(w, rgn, TRUE);  // the system now owns `rgn`
+                if (st.mine) DeleteObject(st.mine);
+                st = TopRound{copy, width, height, r};
+                return TRUE;
+            }, (LPARAM)&ctx);
+            return TRUE;
+        }, (LPARAM)&seen);
+    }
+    for (auto it = t_topRound.begin(); it != t_topRound.end();) {
+        if (!seen.count(it->first)) {
+            UnroundPage(it->first, it->second);
+            it = t_topRound.erase(it);
+        } else
+            ++it;
+    }
+}
+
 // Dia also lays an invisible window over the toolbar strip (BoostBrowser.WindowCaptionInputSink before
 // Dia 1.6, BoostBrowser.NativeCaptionInputWindow since) that
 // turns presses there into window drags. With the toolbar hidden the page sits under it, so its shape is
@@ -9679,6 +9762,8 @@ bool Ui_Tick() {
             UpdateAddressField();
             UpdateProfileEmoji();
             UpdateSquareCorners();
+            stage = "pageTopCorners";
+            UpdatePageTopCorners();
         }
         stage = "downloads";
         UpdateDownloadsPopup();
