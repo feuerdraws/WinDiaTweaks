@@ -118,6 +118,8 @@ struct Peek {
     HWND backdrop = nullptr;  // (the animation thread's: Dia's window is owned by it)
     RECT target{};            // where the preview's page goes, screen pixels
     RECT pageArea{};          // the page you're in
+    RECT card{};              // where the dim goes
+    int cardRad = 0;
     POINT origin{};
     std::wstring url;
     Phase phase = kLoading;
@@ -375,6 +377,8 @@ struct GlanceOpen {
     RECT pageArea, target, link;
     double scale;
     HWND backdrop;  // (back to the UI thread)
+    RECT card{};    // where the dim goes (the page, less a toolbar over it), screen pixels
+    int cardRad = 0;  // its corner radius in pixels, 0: square
 };
 
 struct GlanceClose {
@@ -385,6 +389,19 @@ struct GlanceClose {
     int style = 0;      // expand: an ExpandStyle (peekExpand)
     bool fast = false;  // expand: the quick growth (split)
 };
+
+// Where the dim goes: the page, with the card's rounded corners and without a toolbar shown over it.
+void FillCard(GlanceOpen& o, const RECT& pr) {
+    o.card = pr;
+    o.cardRad = 0;
+    RECT c{};
+    int r = 0;
+    bool shown = true;
+    if (!Ui_PageCard(o.owner, &c, &r, &shown)) return;
+    o.cardRad = r;
+    RECT in;
+    if (shown && c.top > pr.top + 2 && IntersectRect(&in, &pr, &c)) o.card = in;
+}
 
 struct GlancePatch {  // a picture over a screen rectangle (null bitmap: none)
     HBITMAP bmp;
@@ -406,6 +423,8 @@ struct Glance {
     HWND guard = nullptr;  // over your sidebar's edge: dragging it (resizing the sidebar) is caught while open
     HWND edge = nullptr;   // over the preview's own sidebar edge, just inside the card's left side: the same
     RECT pageArea{}, target{}, link{};
+    RECT dimRect{};  // where the dim goes (inside pageArea)
+    int cardRad = 0;
     double scale = 1;
     GPhase phase = gIdle;
     double start = 0, dur = 0;  // seconds (Now)
@@ -1557,10 +1576,25 @@ void PlaceGuard() {
                      SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+void ShapeBackdrop() {
+    if (!G.backdrop) return;
+    RECT c = IsRectEmpty(&G.dimRect) ? G.pageArea : G.dimRect;
+    if (G.cardRad <= 0 && EqualRect(&c, &G.pageArea)) {
+        SetWindowRgn(G.backdrop, nullptr, TRUE);
+        return;
+    }
+    OffsetRect(&c, -G.pageArea.left, -G.pageArea.top);
+    HRGN rgn = G.cardRad > 0 ? CreateRoundRectRgn(c.left, c.top, c.right + 1, c.bottom + 1, 2 * G.cardRad, 2 * G.cardRad)
+                             : CreateRectRgn(c.left, c.top, c.right, c.bottom);
+    SetWindowRgn(G.backdrop, rgn, TRUE);  // the system now owns rgn
+}
+
 void StartGlance(GlanceOpen* o) {
     EndGlance();
     HINSTANCE inst = GetModuleHandleW(nullptr);
     G.pageArea = o->pageArea;
+    G.dimRect = o->card;
+    G.cardRad = o->cardRad;
     G.target = o->target;
     G.link = o->link;
     G.scale = o->scale;
@@ -1570,6 +1604,7 @@ void StartGlance(GlanceOpen* o) {
                                  inst, nullptr);
     o->backdrop = G.backdrop;
     if (!G.backdrop) return;
+    ShapeBackdrop();
     G.dimFrom = G.dimTo = 0;
     G.dimStart = Now();
     SetDimAlpha(0);
@@ -1629,10 +1664,14 @@ LRESULT CALLBACK GlanceCtlProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case GM_MOVE: {
         auto* o = reinterpret_cast<GlanceOpen*>(lp);
         G.pageArea = o->pageArea;
+        G.dimRect = o->card;
+        G.cardRad = o->cardRad;
         G.target = o->target;
-        if (G.backdrop)
+        if (G.backdrop) {
             SetWindowPos(G.backdrop, nullptr, G.pageArea.left, G.pageArea.top, G.pageArea.right - G.pageArea.left,
                          G.pageArea.bottom - G.pageArea.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            ShapeBackdrop();
+        }
         PlaceGuard();
         if (G.phase == gOpen) {
             PlaceCard(G.target);
@@ -2186,6 +2225,7 @@ void RevealPage(Peek* p, HWND page) {
     p->phase = kOpen;
     if (g_ctl && GetWindowRect(page, &pr) && !EqualRect(&pr, &p->target)) {  // (the card exactly under the page)
         GlanceOpen o{p->dia, p->pageArea, pr, {}, Scale(p->dia), nullptr};
+        FillCard(o, p->pageArea);
         SendMessageW(g_ctl, GM_MOVE, 0, (LPARAM)&o);
     }
     if (g_ctl) PostMessageW(g_ctl, GM_SHOWN, 0, 0);
@@ -3113,6 +3153,8 @@ void StartCard(Peek* p) {
     int lw = (int)std::lround(kLinkWDip * s), lh = (int)std::lround(kLinkHDip * s);
     GlanceOpen o{p->dia, p->pageArea, p->target,
                  {p->origin.x - lw / 2, p->origin.y - lh / 2, p->origin.x + lw / 2, p->origin.y + lh / 2}, s, nullptr};
+    FillCard(o, p->pageArea);
+    p->card = o.card, p->cardRad = o.cardRad;
     SendMessageW(g_ctl, GM_OPEN, 0, (LPARAM)&o);
     p->backdrop = o.backdrop;
     if (!p->backdrop) Dismiss();
@@ -3169,10 +3211,13 @@ void Follow() {
     if (p->phase == kOpen && GetForegroundWindow() == p->dia) return Dismiss();  // Dia's own window clicked
     RECT target, pr;
     if (!CardRectFor(p->page, p->dia, target, &pr)) return Destroy();
-    if (EqualRect(&target, &p->target)) return;
+    GlanceOpen o{p->dia, pr, target, {}, Scale(p->dia), nullptr};
+    FillCard(o, pr);
+    if (EqualRect(&target, &p->target) && EqualRect(&o.card, &p->card) && o.cardRad == p->cardRad) return;
     p->target = target;
     p->pageArea = pr;
-    GlanceOpen o{p->dia, pr, target, {}, Scale(p->dia), nullptr};
+    p->card = o.card;
+    p->cardRad = o.cardRad;
     if (g_ctl) SendMessageW(g_ctl, GM_MOVE, 0, (LPARAM)&o);
 }
 

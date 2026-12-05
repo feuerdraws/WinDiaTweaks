@@ -72,6 +72,9 @@ std::wstring Ui_HoveredLink(HWND top);
 void Ui_SetPeekWindow(HWND w);
 // Peek's preview window: no resizing, maximizing or minimizing (false until WinUI has its AppWindow).
 bool Ui_PeekFixedSize(HWND w);
+// The visible page card of a Dia window (screen pixels), its corner radius in pixels, and whether the
+// toolbar is shown over it. False unless Toolbar color = Sidebar rounds the page's corners.
+bool Ui_PageCard(HWND dia, RECT* card, int* radiusPx, bool* toolbarShown);
 
 // Peek "open as tab": where a window's tab row is (screen pixels), and, with its tab menu open, Dia's
 // "Move to Window" to the window `to` (1 done, 0 menu not open yet, -1 can't).

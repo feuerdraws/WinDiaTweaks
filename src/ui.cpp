@@ -1535,7 +1535,7 @@ static mux::DependencyProperty LookForegroundDp(const mux::DependencyObject& d) 
 }
 
 static muxm::Brush LookWant(const mux::DependencyProperty& dp) {
-    if (dp == muxc::Panel::BackgroundProperty()) return LookClear();
+    if (dp == muxc::Panel::BackgroundProperty() || dp == muxc::Border::BackgroundProperty()) return LookClear();
     return t_lookText;  // foregrounds and icon fills
 }
 
@@ -1854,6 +1854,13 @@ static void UpdateToolbarLook() {
                 LookPalette(strip);
             }
         LookWalk(host, 0);
+        // The thin line along the toolbar's bottom edge: with the toolbar hidden it pokes in at the top of
+        // the window, and with the toolbar in the sidebar's color it has nothing to separate.
+        auto sep = FindVisual(host, [](const mux::DependencyObject& d) {
+            auto fe = d.try_as<mux::FrameworkElement>();
+            return fe && fe.Name() == L"BottomSeparator";
+        });
+        if (auto b = sep.try_as<muxc::Border>()) LookOverride(b, muxc::Border::BackgroundProperty());
     }
     for (auto h : FindNodes(L"diatweaksArcWinStrip"))  // Arc (Windows): the page's controls live here
         if (auto strip = Obj<mux::DependencyObject>(h)) LookWalk(strip, 0);
@@ -8832,6 +8839,43 @@ static void KeepCaptionAbove(const mux::FrameworkElement& grid, const mux::Frame
     }
 }
 
+// In split view Dia draws the Chat button over the window's top strip (ChatButtonTooltipHost, in its own
+// ContentControl beside the window buttons), not in a toolbar, so hiding the toolbar left it standing.
+// It fades with the window buttons.
+static thread_local std::map<void*, bool> t_chatHidden;
+static void UpdateChatOverlay(const mux::XamlRoot& root, bool hide, bool animate) {
+    for (auto h : FindNodes(L"ChatButtonTooltipHost")) {
+        auto host = Obj<mux::FrameworkElement>(h);
+        if (!host || host.XamlRoot() != root) continue;
+        mux::FrameworkElement el = host;
+        for (int i = 0; i < 2; i++) {  // ChatButtonTooltipHost > ContentPresenter > ContentControl
+            auto p = muxm::VisualTreeHelper::GetParent(el).try_as<mux::FrameworkElement>();
+            if (!p) break;
+            el = p;
+        }
+        void* id = winrt::get_abi(el);
+        auto it = t_chatHidden.find(id);
+        bool was = it != t_chatHidden.end() && it->second;
+        if (was == hide) continue;
+        t_chatHidden[id] = hide;
+        try {
+            auto visual = winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(el);
+            if (animate) {
+                auto comp = visual.Compositor();
+                auto fade = comp.CreateScalarKeyFrameAnimation();
+                fade.InsertKeyFrame(1.0f, hide ? 0.0f : 1.0f, comp.CreateCubicBezierEasingFunction({0.2f, 0.0f}, {0.0f, 1.0f}));
+                fade.Duration(std::chrono::milliseconds(hide ? 140 : 200));
+                visual.StartAnimation(L"Opacity", fade);
+            } else {
+                visual.StopAnimation(L"Opacity");
+                visual.Opacity(hide ? 0.0f : 1.0f);
+            }
+        } catch (...) {
+        }
+        el.IsHitTestVisible(!hide);
+    }
+}
+
 // For the "Hide window buttons" tweak (no animation) and for windows with no hidden toolbar.
 static void UpdateCaptionButtons(const std::function<bool(const mux::FrameworkElement&)>& toolbarHidden) {
     FindCaptions();
@@ -8854,6 +8898,7 @@ static void UpdateCaptionButtons(const std::function<bool(const mux::FrameworkEl
         GlueCaptionButtons(fe, barH);
         bool hide = always || toolbarHidden(fe);
         if (hide != c.hidden) SetCaptionHidden(c, hide, !always);
+        UpdateChatOverlay(root, hide, !always);
     }
 }
 
@@ -9327,9 +9372,16 @@ static void UpdatePageTopCorners() {
                     wcscmp(cls, L"Chrome_WidgetWin_1") != 0 || t_tidyMasked.count(w) || t_pageClips.count(w) ||
                     !GetWindowRect(w, &wr))
                     return TRUE;
-                // A page window, not one of Chromium's popups.
-                if (!FindWindowExW(w, nullptr, L"Chrome_RenderWidgetHostHWND", nullptr)) return TRUE;
+                // A page window, not one of Chromium's popups: it has a render widget, or it's page-sized
+                // (the about:blank page Dia shows while a new tab loads has none yet).
                 int width = wr.right - wr.left, height = wr.bottom - wr.top;
+                UINT dpi = GetDpiForWindow(c.top);
+                static thread_local std::set<HWND> logged;  // (each decision is logged once per window)
+                if (!FindWindowExW(w, nullptr, L"Chrome_RenderWidgetHostHWND", nullptr) &&
+                    (width < MulDiv(400, dpi, 96) || height < MulDiv(300, dpi, 96))) {
+                    if (logged.insert(w).second) Log("page corners: window %p %dx%d skipped (not a page)", (void*)w, width, height);
+                    return TRUE;
+                }
                 int r = TopRoundRadius(w);
                 if (r < 1 || width < 4 * r || height < 4 * r) return TRUE;
                 c.seen->insert(w);
@@ -9340,6 +9392,7 @@ static void UpdatePageTopCorners() {
                 DeleteObject(cur);
                 if (ours && st.w == width && st.h == height && st.r == r) return TRUE;  // still right
                 if (!ours && has) {  // a shape someone else gave it (Dia's, Peek's, another tweak's): leave it
+                    if (logged.insert(w).second) Log("page corners: window %p %dx%d skipped (has its own shape)", (void*)w, width, height);
                     if (st.mine) DeleteObject(st.mine), st.mine = nullptr;
                     return TRUE;
                 }
@@ -9349,6 +9402,7 @@ static void UpdatePageTopCorners() {
                 SetWindowRgn(w, rgn, TRUE);  // the system now owns `rgn`
                 if (st.mine) DeleteObject(st.mine);
                 st = TopRound{copy, width, height, r};
+                if (logged.insert(w).second) Log("page corners: window %p %dx%d rounded (radius %d)", (void*)w, width, height, r);
                 return TRUE;
             }, (LPARAM)&ctx);
             return TRUE;
@@ -9378,32 +9432,91 @@ struct CardRounded {
 static thread_local std::vector<CardRounded> t_cardRound;
 struct CardRect {
     double x, y, w, h, rad;
+    bool loose = false;  // also narrower elements with a background that fill the card's height (a split pane)
 };
+
+// An element that draws, or is set up to draw, an outline (a border or stroke), like the selected split
+// pane's focus highlight: left as Dia made it, since only the plain backgrounds behind the page show square
+// corners. Dia sets the highlight's brush after it builds the pane (on a tab switch the element is new and
+// still looks plain for a moment), so a brush or thickness that's set at all, even to nothing, or bound,
+// counts.
+static bool HasOutline(const mux::FrameworkElement& fe) {
+    auto isSet = [&](const mux::DependencyProperty& dp) {
+        if (fe.GetBindingExpression(dp)) return true;
+        auto v = fe.ReadLocalValue(dp);
+        return v && v != mux::DependencyProperty::UnsetValue();
+    };
+    auto thick = [](const mux::Thickness& t) { return t.Left > 0 || t.Top > 0 || t.Right > 0 || t.Bottom > 0; };
+    // (what it is now, or what Dia has set or bound for it: a visual state's value counts as the former)
+    if (auto b = fe.try_as<muxc::Border>())
+        return b.BorderBrush() || thick(b.BorderThickness()) || isSet(muxc::Border::BorderBrushProperty()) ||
+               isSet(muxc::Border::BorderThicknessProperty());
+    if (auto g = fe.try_as<muxc::Grid>())
+        return g.BorderBrush() || thick(g.BorderThickness()) || isSet(muxc::Grid::BorderBrushProperty()) ||
+               isSet(muxc::Grid::BorderThicknessProperty());
+    if (auto c = fe.try_as<muxc::Control>())
+        return c.BorderBrush() || thick(c.BorderThickness()) || isSet(muxc::Control::BorderBrushProperty()) ||
+               isSet(muxc::Control::BorderThicknessProperty());
+    if (auto cp = fe.try_as<muxc::ContentPresenter>())
+        return cp.BorderBrush() || thick(cp.BorderThickness()) || isSet(muxc::ContentPresenter::BorderBrushProperty()) ||
+               isSet(muxc::ContentPresenter::BorderThicknessProperty());
+    if (auto sh = fe.try_as<muxsh::Shape>()) return sh.Stroke() != nullptr || isSet(muxsh::Shape::StrokeProperty());
+    return false;
+}
+
+// Does the element paint a background (a pane's backdrop), as opposed to just holding things?
+static bool HasFill(const mux::FrameworkElement& fe) {
+    if (auto b = fe.try_as<muxc::Border>()) return b.Background() != nullptr;
+    if (auto g = fe.try_as<muxc::Panel>()) return g.Background() != nullptr;
+    if (auto c = fe.try_as<muxc::Control>()) return c.Background() != nullptr;
+    if (auto cp = fe.try_as<muxc::ContentPresenter>()) return cp.Background() != nullptr;
+    if (auto sh = fe.try_as<muxsh::Shape>()) return sh.Fill() != nullptr;
+    return false;
+}
+
+// Elements that matched on the previous pass: a new element is only rounded once it has stayed put for a
+// pass (Dia gives a freshly built split pane its outline a moment after it exists), and one that gains an
+// outline after we rounded it is put back.
+static thread_local std::set<void*> t_cardSeenPrev, t_cardSeenNow;
 
 static void RoundUnderCard(const mux::DependencyObject& d, const CardRect& c, int depth) {
     if (!d || depth > 12) return;
     if (auto fe = d.try_as<mux::FrameworkElement>()) {
-        if (fe.Visibility() == mux::Visibility::Visible && std::abs(fe.ActualWidth() - c.w) <= 1.5 &&
-            std::abs(fe.ActualHeight() - c.h) <= 1.5) {
+        bool placeholder = fe.Name() == L"DelayedSwitchPlaceholder";  // (what Dia shows while a new tab loads)
+        double w = fe.ActualWidth();
+        bool exactW = std::abs(w - c.w) <= 1.5;
+        bool paneW = c.loose && w >= 150 && w < c.w - 1.5;
+        if (fe.Visibility() == mux::Visibility::Visible && (placeholder || exactW || paneW)) {
             auto at = fe.TransformToVisual(nullptr).TransformPoint({0, 0});
-            if (std::abs(at.X - c.x) <= 1.5 && std::abs(at.Y - c.y) <= 1.5) {
+            // Same left, width and bottom as the card; the top may be up to a toolbar's height higher (with
+            // the toolbar hidden the page runs up to the top of the window).
+            double tol = paneW ? 3 : 1.5;
+            bool inside = exactW ? std::abs(at.X - c.x) <= 1.5 : (at.X >= c.x - tol && at.X + w <= c.x + c.w + tol);
+            if (placeholder || (inside && std::abs(at.Y + fe.ActualHeight() - (c.y + c.h)) <= tol && at.Y <= c.y + tol &&
+                                at.Y >= c.y - 45)) {
+                bool paint = !paneW || HasFill(fe);
+                void* key = winrt::get_abi(fe);
+                bool settled = t_cardSeenPrev.count(key) != 0;
+                if (paint) t_cardSeenNow.insert(key);
                 if (auto rc = fe.try_as<muxsh::Rectangle>()) {
-                    if (rc.RadiusX() < 1) {
+                    if (paint && settled && rc.RadiusX() < 1 && !HasOutline(fe)) {
                         CardRounded s;
                         s.el = winrt::make_weak(fe), s.shape = true, s.rx = rc.RadiusX(), s.ry = rc.RadiusY();
                         t_cardRound.push_back(s);
                         rc.RadiusX(c.rad), rc.RadiusY(c.rad);
-                        Log("card round: %ls '%ls'", winrt::get_class_name(fe).c_str(), fe.Name().c_str());
+                        Log("card round: %ls '%ls' %.0f,%.0f %.0fx%.0f", winrt::get_class_name(fe).c_str(), fe.Name().c_str(), at.X, at.Y, w,
+                            fe.ActualHeight());
                     }
-                } else {
+                } else if (paint && settled) {
                     bool ok;
                     auto r = GetRadius(fe, ok);
-                    if (ok && !SmallRounded(r)) {
+                    if (ok && !SmallRounded(r) && !HasOutline(fe)) {
                         CardRounded s;
                         s.el = winrt::make_weak(fe), s.saved = r;
                         t_cardRound.push_back(s);
                         SetRadius(fe, {c.rad, c.rad, c.rad, c.rad});
-                        Log("card round: %ls '%ls'", winrt::get_class_name(fe).c_str(), fe.Name().c_str());
+                        Log("card round: %ls '%ls' %.0f,%.0f %.0fx%.0f", winrt::get_class_name(fe).c_str(), fe.Name().c_str(), at.X, at.Y, w,
+                            fe.ActualHeight());
                     }
                 }
             }
@@ -9411,6 +9524,27 @@ static void RoundUnderCard(const mux::DependencyObject& d, const CardRect& c, in
     }
     int n = muxm::VisualTreeHelper::GetChildrenCount(d);
     for (int i = 0; i < n; i++) RoundUnderCard(muxm::VisualTreeHelper::GetChild(d, i), c, depth + 1);
+}
+
+// A look at what is under a split view's hosts, to learn how its panes and their highlight are built:
+// the big elements only, once for each change in how many panes and rounded elements there are.
+static void DumpPanes(const mux::DependencyObject& d, int depth, int& lines) {
+    if (!d || depth > 14 || lines > 160) return;
+    if (auto fe = d.try_as<mux::FrameworkElement>()) {
+        if (fe.Visibility() != mux::Visibility::Visible) return;
+        if (fe.ActualWidth() >= 100 && fe.ActualHeight() >= 100) {
+            auto at = fe.TransformToVisual(nullptr).TransformPoint({0, 0});
+            bool ok;
+            auto r = GetRadius(fe, ok);
+            auto b = fe.try_as<muxc::Border>();
+            Log("pane tree: %*s%ls '%ls' %.0f,%.0f %.0fx%.0f fill=%d outline=%d radius=%.0f%s", depth * 2, "",
+                winrt::get_class_name(fe).c_str(), fe.Name().c_str(), at.X, at.Y, fe.ActualWidth(), fe.ActualHeight(), HasFill(fe) ? 1 : 0,
+                HasOutline(fe) ? 1 : 0, ok ? r.TopLeft : -1.0, b && b.BorderThickness().Left > 0 ? " bordered" : "");
+            lines++;
+        }
+    }
+    int n = muxm::VisualTreeHelper::GetChildrenCount(d);
+    for (int i = 0; i < n; i++) DumpPanes(muxm::VisualTreeHelper::GetChild(d, i), depth + 1, lines);
 }
 
 static void UpdateCardRound() {
@@ -9423,10 +9557,24 @@ static void UpdateCardRound() {
                     SetRadius(fe, s.saved);
             }
         t_cardRound.clear();
+        t_cardSeenPrev.clear(), t_cardSeenNow.clear();
         return;
     }
     t_cardRound.erase(std::remove_if(t_cardRound.begin(), t_cardRound.end(), [](const CardRounded& c) { return !c.el.get(); }),
                       t_cardRound.end());
+    // One that has got an outline since (the split view's focus highlight): Dia's look goes back on.
+    for (auto it = t_cardRound.begin(); it != t_cardRound.end();) {
+        auto fe = it->el.get();
+        if (fe && HasOutline(fe)) {
+            if (it->shape) {
+                if (auto rc = fe.try_as<muxsh::Rectangle>()) rc.RadiusX(it->rx), rc.RadiusY(it->ry);
+            } else
+                SetRadius(fe, it->saved);
+            Log("card round: put back %ls '%ls' (it has an outline)", winrt::get_class_name(fe).c_str(), fe.Name().c_str());
+            it = t_cardRound.erase(it);
+        } else
+            ++it;
+    }
     for (auto h : FindNodes(L"SharedSurface")) {
         auto surf = Obj<mux::FrameworkElement>(h);
         if (!surf || surf.ActualWidth() < 1 || surf.ActualHeight() < 1) continue;
@@ -9435,10 +9583,78 @@ static void UpdateCardRound() {
         double rad = ok ? cr.TopLeft : 0;
         if (rad < 1) continue;
         auto at = surf.TransformToVisual(nullptr).TransformPoint({0, 0});
-        CardRect c{at.X, at.Y, surf.ActualWidth(), surf.ActualHeight(), rad};
+        CardRect c{at.X, at.Y, surf.ActualWidth(), surf.ActualHeight(), rad, true};
         for (auto const& host : PageContentHosts())
             if (host.XamlRoot() == surf.XamlRoot()) RoundUnderCard(host, c, 0);
     }
+    // Split view: each pane has its own background behind its page window; round those that cover a
+    // page window exactly too.
+    for (auto const& host : PageContentHosts()) {
+        auto root = host.XamlRoot();
+        HWND top = root ? TopWindowFor(root) : nullptr;
+        if (!top) continue;
+        double sc = root.RasterizationScale();
+        POINT o{0, 0};
+        ClientToScreen(top, &o);
+        struct Ctx {
+            HWND top;
+            std::vector<RECT> pages;
+        } cx{top, {}};
+        EnumChildWindows(top, [](HWND w, LPARAM lp) -> BOOL {
+            auto& c = *(Ctx*)lp;
+            wchar_t cls[64]{};
+            RECT wr;
+            if (GetParent(w) != c.top || !IsWindowVisible(w) || !GetClassNameW(w, cls, ARRAYSIZE(cls)) ||
+                wcscmp(cls, L"Chrome_WidgetWin_1") != 0 || t_tidyMasked.count(w) || !GetWindowRect(w, &wr) ||
+                !FindWindowExW(w, nullptr, L"Chrome_RenderWidgetHostHWND", nullptr))
+                return TRUE;
+            c.pages.push_back(wr);
+            return TRUE;
+        }, (LPARAM)&cx);
+        for (auto& wr : cx.pages) {
+            CardRect c{(wr.left - o.x) / sc, (wr.top - o.y) / sc, (wr.right - wr.left) / sc, (wr.bottom - wr.top) / sc, 7};
+            RoundUnderCard(host, c, 0);
+        }
+        static thread_local int sig = -1, dumps = 0;
+        int now = (int)cx.pages.size() * 1000 + (int)t_cardRound.size();
+        if (now != sig && dumps < 8 && cx.pages.size() > 0) {
+            sig = now, dumps++;
+            Log("pane tree: %d page windows, %d rounded", (int)cx.pages.size(), (int)t_cardRound.size());
+            int lines = 0;
+            DumpPanes(host, 0, lines);
+        }
+    }
+    t_cardSeenPrev = std::move(t_cardSeenNow);
+    t_cardSeenNow.clear();
+}
+
+// Peek's dim should cover the page the way the card does: with the card's rounded corners, and not over a
+// toolbar that is shown over the page. Screen pixels; false when the corners aren't rounded by Toolbar color.
+bool Ui_PageCard(HWND dia, RECT* card, int* radiusPx, bool* toolbarShown) {
+    if (!TopRoundWanted()) return false;
+    for (auto h : FindNodes(L"SharedSurface")) {
+        auto surf = Obj<mux::FrameworkElement>(h);
+        if (!surf || surf.ActualWidth() < 1 || surf.ActualHeight() < 1) continue;
+        auto root = surf.XamlRoot();
+        if (!root || TopWindowFor(root) != dia) continue;
+        double sc = root.RasterizationScale();
+        POINT o{0, 0};
+        ClientToScreen(dia, &o);
+        auto at = surf.TransformToVisual(nullptr).TransformPoint({0, 0});
+        card->left = o.x + (LONG)std::lround(at.X * sc);
+        card->top = o.y + (LONG)std::lround(at.Y * sc);
+        card->right = o.x + (LONG)std::lround((at.X + surf.ActualWidth()) * sc);
+        card->bottom = o.y + (LONG)std::lround((at.Y + surf.ActualHeight()) * sc);
+        bool ok;
+        auto cr = GetRadius(surf, ok);
+        *radiusPx = (int)std::lround((ok && cr.TopLeft >= 1 ? cr.TopLeft : 7.0) * sc);
+        bool shown = true;
+        for (auto& [hnd, a] : t_bars)
+            if (auto g = a.group.get(); g && a.managed && g.XamlRoot() == root) shown = a.offset > -BarHeight(a) * 0.5;
+        *toolbarShown = shown;
+        return true;
+    }
+    return false;
 }
 
 // Dia also lays an invisible window over the toolbar strip (BoostBrowser.WindowCaptionInputSink before
@@ -9877,9 +10093,11 @@ bool Ui_Tick() {
             UpdateProfileEmoji();
             UpdateSquareCorners();
             stage = "pageTopCorners";
-            UpdatePageTopCorners();
             UpdateCardRound();
         }
+        // Every tick, not every third: a new tab's about:blank page window is only there for a moment.
+        stage = "pageTopCorners";
+        UpdatePageTopCorners();
         stage = "downloads";
         UpdateDownloadsPopup();
         if (tick % 5 == 0) {
