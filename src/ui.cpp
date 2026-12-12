@@ -5544,6 +5544,17 @@ static void LogDownloadsState(const mux::FrameworkElement& el, const mux::XamlRo
         if (now != last) {
             last = now;
             Log("downloads: %ls", now.c_str());
+            // Popups Dia has open (one with a big transparent child would swallow the pointer).
+            try {
+                for (auto const& p : muxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(root)) {
+                    auto ch = p.Child();
+                    auto cf = ch.try_as<mux::FrameworkElement>();
+                    Log("downloads: open popup %ls '%ls' %.0fx%.0f at %.0f,%.0f lightdismiss=%d", ch ? winrt::get_class_name(ch).c_str() : L"(none)",
+                        cf ? cf.Name().c_str() : L"", cf ? cf.ActualWidth() : 0.0, cf ? cf.ActualHeight() : 0.0, p.HorizontalOffset(), p.VerticalOffset(),
+                        (int)p.IsLightDismissEnabled());
+                }
+            } catch (...) {
+            }
             // And what Windows itself puts under the button's middle: the window there, and what the top
             // window answers to a hit test at that point (HTCLIENT 1, HTCAPTION 2, ...).
             if (HWND top = TopWindowFor(root)) {
@@ -5592,22 +5603,32 @@ static void ProbeDownloads(const mux::FrameworkElement& el, const muxc::Grid& fo
         if (count++ < 24) Log("downloads: %s (%s)", what, SidebarDocked(root) ? "docked" : "floating");
     };
     // Which element the pointer really lands on near the bottom left of the sidebar (routing can differ from
-    // hit testing): once for each change, a few times.
+    // hit testing), with where the button is in the same coordinates: once for each change, a few times.
     static thread_local std::set<void*> footHooked;
     if (footHooked.insert(winrt::get_abi(footer)).second)
         footer.AddHandler(mux::UIElement::PointerMovedEvent(),
-                          winrt::box_value(mux::Input::PointerEventHandler([](wf::IInspectable const& sender, mux::Input::PointerRoutedEventArgs const& e) {
+                          winrt::box_value(mux::Input::PointerEventHandler([root](wf::IInspectable const& sender, mux::Input::PointerRoutedEventArgs const& e) {
                               static thread_local int count = 0;
                               static thread_local std::wstring last;
                               auto g = sender.try_as<mux::FrameworkElement>();
-                              if (!g || count >= 30) return;
+                              if (!g || count >= 40) return;
                               auto pt = e.GetCurrentPoint(g).Position();
-                              if (pt.Y < g.ActualHeight() - 90 || pt.X > 90) return;
+                              if (pt.Y < g.ActualHeight() - 120 || pt.X > 120) return;
                               auto src = e.OriginalSource().try_as<mux::FrameworkElement>();
                               std::wstring k = src ? std::wstring(winrt::get_class_name(src)) + L" '" + std::wstring(src.Name()) + L"'" : L"?";
-                              if (k == last) return;
-                              last = k, count++;
-                              Log("downloads: pointer at %.0f,%.0f is over %ls", pt.X, pt.Y, k.c_str());
+                              wchar_t where[160]{};
+                              bool inside = false;
+                              if (auto b = t_dlHas ? t_dl.el.get() : nullptr) {
+                                  auto at = b.TransformToVisual(g).TransformPoint({0, 0});
+                                  inside = pt.X >= at.X && pt.X <= at.X + b.ActualWidth() && pt.Y >= at.Y && pt.Y <= at.Y + b.ActualHeight();
+                                  swprintf_s(where, L"; button at %.0f,%.0f %.0fx%.0f, pointer %s it; footer %.0fx%.0f", at.X, at.Y, b.ActualWidth(),
+                                             b.ActualHeight(), inside ? L"inside" : L"outside", g.ActualWidth(), g.ActualHeight());
+                              }
+                              std::wstring key = k + (inside ? L"|in" : L"|out") + (SidebarDocked(root) ? L"|d" : L"|f");
+                              if (key == last) return;
+                              last = key, count++;
+                              Log("downloads: pointer at %.0f,%.0f is over %ls (%s)%ls", pt.X, pt.Y, k.c_str(),
+                                  SidebarDocked(root) ? "docked" : "floating", where);
                           })),
                           true);
     el.AddHandler(mux::UIElement::PointerEnteredEvent(),
