@@ -5408,6 +5408,7 @@ struct DownloadsMoved {
     std::vector<winrt::hstring> keys;  // the app's brushes we gave it, for the toolbar's palette keys it left behind
     bool probed = false;
     int flyoutConstrain = -1;  // the history pop-up's own ShouldConstrainToRootBounds (-1: not read yet)
+    int flyoutPlacement = -1;  // and its Placement
 };
 static thread_local DownloadsMoved t_dl;
 static thread_local bool t_dlHas = false;
@@ -5453,7 +5454,10 @@ static void ReturnDownloads() {
             if (el.Resources().HasKey(winrt::box_value(k))) el.Resources().Remove(winrt::box_value(k));
         t_dl.keys.clear();
         if (t_dl.flyoutConstrain >= 0)
-            if (auto f = DownloadsFlyout(el)) f.ShouldConstrainToRootBounds(t_dl.flyoutConstrain != 0);
+            if (auto f = DownloadsFlyout(el)) {
+                f.ShouldConstrainToRootBounds(t_dl.flyoutConstrain != 0);
+                if (t_dl.flyoutPlacement >= 0) f.Placement((muxc::Primitives::FlyoutPlacementMode)t_dl.flyoutPlacement);
+            }
         el.ClearValue(mux::FrameworkElement::RequestedThemeProperty());
         if (auto from = t_dl.from.get()) from.Children().InsertAt((std::min)(t_dl.index, from.Children().Size()), el);
         Log("downloads: button back in the toolbar");
@@ -5504,11 +5508,39 @@ static void TuneDownloadsFlyout(const mux::FrameworkElement& el, const mux::Xaml
         auto f = DownloadsFlyout(el);
         if (!f) return;
         if (t_dl.flyoutConstrain < 0) t_dl.flyoutConstrain = f.ShouldConstrainToRootBounds() ? 1 : 0;
-        bool want = SidebarDocked(root) ? t_dl.flyoutConstrain != 0 : false;
-        if (f.ShouldConstrainToRootBounds() != want) {
+        if (t_dl.flyoutPlacement < 0) t_dl.flyoutPlacement = (int)f.Placement();
+        bool docked = SidebarDocked(root);
+        bool want = docked ? t_dl.flyoutConstrain != 0 : false;
+        // A windowed pop-up isn't kept inside Dia's window as the flyout is: opened from the button's left edge
+        // it grows to the right and up, so it stays over the window.
+        auto place = docked ? (muxc::Primitives::FlyoutPlacementMode)t_dl.flyoutPlacement
+                            : muxc::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft;
+        if (f.ShouldConstrainToRootBounds() != want || f.Placement() != place) {
             f.ShouldConstrainToRootBounds(want);
+            f.Placement(place);
             Log("downloads: history pop-up %s", want ? "in the window" : "in its own window");
         }
+    } catch (...) {
+    }
+}
+
+// What stands between the pointer and the button, as the sidebar docks and floats: logged when it changes.
+static void LogDownloadsState(const mux::FrameworkElement& el, const mux::XamlRoot& root) {
+    static thread_local std::wstring last;
+    try {
+        auto btn = FindVisual(el, [](const mux::DependencyObject& d) { return (bool)d.try_as<muxc::Button>(); }).try_as<muxc::Button>();
+        mux::DependencyObject start = el;
+        if (btn) start = btn;
+        std::wstring off, noHit;
+        for (mux::DependencyObject d = start; d; d = muxm::VisualTreeHelper::GetParent(d)) {
+            auto fe = d.try_as<mux::FrameworkElement>();
+            std::wstring who = std::wstring(winrt::get_class_name(d)) + L" '" + (fe ? std::wstring(fe.Name()) : L"") + L"'";
+            if (auto c = d.try_as<muxc::Control>(); c && !c.IsEnabled()) off = who;  // (the topmost one: where it starts)
+            if (auto u = d.try_as<mux::UIElement>(); u && !u.IsHitTestVisible() && noHit.empty()) noHit = who;
+        }
+        std::wstring now = std::wstring(SidebarDocked(root) ? L"docked" : L"floating") + L" disabled by: " + (off.empty() ? L"nothing" : off) +
+                           L"; not hit testable: " + (noHit.empty() ? L"nothing" : noHit);
+        if (now != last) last = now, Log("downloads: %ls", now.c_str());
     } catch (...) {
     }
 }
@@ -5529,10 +5561,30 @@ static void ProbeDownloads(const mux::FrameworkElement& el, const muxc::Grid& fo
     // And what the pointer does with it.
     static thread_local std::set<void*> hooked;
     if (!hooked.insert(winrt::get_abi(el)).second) return;
-    auto note = [](const char* what) {
+    auto root = footer.XamlRoot();
+    auto note = [root](const char* what) {
         static thread_local int count = 0;
-        if (count++ < 12) Log("downloads: %s", what);
+        if (count++ < 24) Log("downloads: %s (%s)", what, SidebarDocked(root) ? "docked" : "floating");
     };
+    // Which element the pointer really lands on near the bottom left of the sidebar (routing can differ from
+    // hit testing): once for each change, a few times.
+    static thread_local std::set<void*> footHooked;
+    if (footHooked.insert(winrt::get_abi(footer)).second)
+        footer.AddHandler(mux::UIElement::PointerMovedEvent(),
+                          winrt::box_value(mux::Input::PointerEventHandler([](wf::IInspectable const& sender, mux::Input::PointerRoutedEventArgs const& e) {
+                              static thread_local int count = 0;
+                              static thread_local std::wstring last;
+                              auto g = sender.try_as<mux::FrameworkElement>();
+                              if (!g || count >= 30) return;
+                              auto pt = e.GetCurrentPoint(g).Position();
+                              if (pt.Y < g.ActualHeight() - 90 || pt.X > 90) return;
+                              auto src = e.OriginalSource().try_as<mux::FrameworkElement>();
+                              std::wstring k = src ? std::wstring(winrt::get_class_name(src)) + L" '" + std::wstring(src.Name()) + L"'" : L"?";
+                              if (k == last) return;
+                              last = k, count++;
+                              Log("downloads: pointer at %.0f,%.0f is over %ls", pt.X, pt.Y, k.c_str());
+                          })),
+                          true);
     el.AddHandler(mux::UIElement::PointerEnteredEvent(),
                   winrt::box_value(mux::Input::PointerEventHandler([note](wf::IInspectable const&, auto&&) { note("pointer entered"); })), true);
     el.AddHandler(mux::UIElement::PointerPressedEvent(),
@@ -5577,6 +5629,7 @@ static void UpdateDownloadsInSidebar() {
                 if (muxc::Grid::GetRow(have) != muxc::Grid::GetRow(switcher)) muxc::Grid::SetRow(have, muxc::Grid::GetRow(switcher));
                 PlaceDownloads(have, footer, switcher);
                 TuneDownloadsFlyout(have, root);
+                LogDownloadsState(have, root);
                 if (!t_dl.probed && have.ActualWidth() >= 1) t_dl.probed = true, ProbeDownloads(have, footer);
             }
             return;
