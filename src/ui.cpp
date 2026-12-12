@@ -5661,6 +5661,32 @@ static void ProbeDownloads(const mux::FrameworkElement& el, const muxc::Grid& fo
                                   SidebarDocked(root) ? "docked" : "floating", where);
                           })),
                           true);
+    // The same from the very top of the tree: does the pointer reach XAML at all over the button, and who holds it?
+    static thread_local std::set<void*> rootHooked;
+    if (auto top = root.Content(); top && rootHooked.insert(winrt::get_abi(top)).second)
+        top.AddHandler(mux::UIElement::PointerMovedEvent(),
+                       winrt::box_value(mux::Input::PointerEventHandler([root](wf::IInspectable const& sender, mux::Input::PointerRoutedEventArgs const& e) {
+                           static thread_local int count = 0;
+                           static thread_local bool wasInside = false;
+                           auto top = sender.try_as<mux::UIElement>();
+                           auto b = t_dlHas ? t_dl.el.get() : nullptr;
+                           if (!top || !b || count >= 30) return;
+                           auto pt = e.GetCurrentPoint(top).Position();
+                           auto at = b.TransformToVisual(top).TransformPoint({0, 0});
+                           bool inside = pt.X >= at.X && pt.X <= at.X + b.ActualWidth() && pt.Y >= at.Y && pt.Y <= at.Y + b.ActualHeight();
+                           if (inside == wasInside) return;
+                           wasInside = inside, count++;
+                           auto src = e.OriginalSource().try_as<mux::FrameworkElement>();
+                           uint32_t caps = 0;
+                           try {
+                               if (auto c = top.PointerCaptures()) caps = c.Size();
+                           } catch (...) {
+                           }
+                           Log("downloads: root saw the pointer %s the button at %.0f,%.0f (%s) over %ls '%ls'; captures on the root: %u", inside ? "enter" : "leave",
+                               pt.X, pt.Y, SidebarDocked(root) ? "docked" : "floating", src ? winrt::get_class_name(src).c_str() : L"?",
+                               src ? src.Name().c_str() : L"", caps);
+                       })),
+                       true);
     el.AddHandler(mux::UIElement::PointerEnteredEvent(),
                   winrt::box_value(mux::Input::PointerEventHandler([note](wf::IInspectable const&, auto&&) { note("pointer entered"); })), true);
     el.AddHandler(mux::UIElement::PointerPressedEvent(),
