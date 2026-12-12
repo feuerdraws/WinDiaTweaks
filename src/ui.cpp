@@ -5405,6 +5405,8 @@ struct DownloadsMoved {
     mux::HorizontalAlignment halign{};
     mux::VerticalAlignment valign{};
     int row = 0, rowSpan = 1, col = 0, colSpan = 1;
+    std::vector<winrt::hstring> keys;  // the app's brushes we gave it, for the toolbar's palette keys it left behind
+    bool probed = false;
 };
 static thread_local DownloadsMoved t_dl;
 static thread_local bool t_dlHas = false;
@@ -5425,10 +5427,54 @@ static void ReturnDownloads() {
         muxc::Grid::SetRowSpan(el, t_dl.rowSpan);
         muxc::Grid::SetColumn(el, t_dl.col);
         muxc::Grid::SetColumnSpan(el, t_dl.colSpan);
+        for (auto& k : t_dl.keys)
+            if (el.Resources().HasKey(winrt::box_value(k))) el.Resources().Remove(winrt::box_value(k));
+        t_dl.keys.clear();
+        el.ClearValue(mux::FrameworkElement::RequestedThemeProperty());
         if (auto from = t_dl.from.get()) from.Children().InsertAt((std::min)(t_dl.index, from.Children().Size()), el);
         Log("downloads: button back in the toolbar");
     } catch (...) {
     }
+}
+
+// Centered under the Dia logo (AppMenuButton) and on the footer row, once the button has a size.
+static void PlaceDownloads(const mux::FrameworkElement& el, const muxc::Grid& footer, const mux::FrameworkElement& switcher) {
+    double w = el.ActualWidth(), h = el.ActualHeight();
+    if (w < 1 || h < 1) return;
+    double cx = 15 + w / 2;
+    if (auto logo = FindByName(footer, L"AppMenuButton"); logo && logo.ActualWidth() > 0)
+        cx = logo.TransformToVisual(footer).TransformPoint({(float)(logo.ActualWidth() / 2), 0}).X;
+    double rowH = switcher.ActualHeight() > 0 ? switcher.ActualHeight() : 38;
+    mux::Thickness m{cx - w / 2, 0, 0, (std::max)(0.0, (rowH - h) / 2)};
+    auto cur = el.Margin();
+    if (std::abs(cur.Left - m.Left) > 0.5 || std::abs(cur.Bottom - m.Bottom) > 0.5) el.Margin(m);
+}
+
+// What's under the button's middle and in its way, once: why it doesn't react, if it doesn't.
+static void ProbeDownloads(const mux::FrameworkElement& el, const muxc::Grid& footer) {
+    auto btn = FindVisual(el, [](const mux::DependencyObject& d) { return (bool)d.try_as<muxc::Button>(); }).try_as<muxc::Button>();
+    Log("downloads: %.0fx%.0f visible=%d hit=%d enabled=%d button=%d flyout=%d", el.ActualWidth(), el.ActualHeight(), (int)el.Visibility(),
+        (int)el.IsHitTestVisible(), btn ? (int)btn.IsEnabled() : -1, btn ? 1 : 0, btn && btn.Flyout() ? 1 : 0);
+    auto p = el.TransformToVisual(nullptr).TransformPoint({(float)(el.ActualWidth() / 2), (float)(el.ActualHeight() / 2)});
+    Log("downloads: middle at %.0f,%.0f", p.X, p.Y);
+    int n = 0;
+    for (auto e : muxm::VisualTreeHelper::FindElementsInHostCoordinates(p, footer.XamlRoot().Content(), false)) {
+        if (++n > 6) break;
+        auto fe = e.try_as<mux::FrameworkElement>();
+        Log("downloads: hit %d: %ls '%ls'", n, winrt::get_class_name(e).c_str(), fe ? fe.Name().c_str() : L"");
+    }
+    // And what the pointer does with it.
+    static thread_local std::set<void*> hooked;
+    if (!hooked.insert(winrt::get_abi(el)).second) return;
+    auto note = [](const char* what) {
+        static thread_local int count = 0;
+        if (count++ < 12) Log("downloads: %s", what);
+    };
+    el.AddHandler(mux::UIElement::PointerEnteredEvent(),
+                  winrt::box_value(mux::Input::PointerEventHandler([note](wf::IInspectable const&, auto&&) { note("pointer entered"); })), true);
+    el.AddHandler(mux::UIElement::PointerPressedEvent(),
+                  winrt::box_value(mux::Input::PointerEventHandler([note](wf::IInspectable const&, auto&&) { note("pointer pressed"); })), true);
+    if (btn) btn.Click([note](wf::IInspectable const&, auto&&) { note("click"); });
 }
 
 static void UpdateDownloadsInSidebar() {
@@ -5465,6 +5511,8 @@ static void UpdateDownloadsInSidebar() {
         if (!mine || mine == have) {
             if (have) {  // keep it on the footer's row, whatever Dia does to the sidebar's layout
                 if (muxc::Grid::GetRow(have) != muxc::Grid::GetRow(switcher)) muxc::Grid::SetRow(have, muxc::Grid::GetRow(switcher));
+                PlaceDownloads(have, footer, switcher);
+                if (!t_dl.probed && have.ActualWidth() >= 1) t_dl.probed = true, ProbeDownloads(have, footer);
             }
             return;
         }
@@ -5477,12 +5525,28 @@ static void UpdateDownloadsInSidebar() {
                               muxc::Grid::GetColumn(mine), muxc::Grid::GetColumnSpan(mine)};
         t_dlHas = true;
         from.Children().RemoveAt(idx);
-        // Centered on the footer's row (38 px: the profile switcher's), 15 px from the left: its middle sits
-        // under the Dia logo's.
+        // Placed properly once it has a size (PlaceDownloads); under the Dia logo meanwhile.
         mine.HorizontalAlignment(mux::HorizontalAlignment::Left);
         mine.VerticalAlignment(mux::VerticalAlignment::Bottom);
-        double rowH = switcher.ActualHeight() > 0 ? switcher.ActualHeight() : 38;
-        mine.Margin({15, 0, 0, (std::max)(0.0, (rowH - 32) / 2)});
+        mine.Margin({15, 0, 0, 3});
+        // Dia keeps the toolbar's palette (hover and pressed fills, ...) in the toolbar's resources, which the
+        // button no longer inherits: give it the app's own brushes for those keys, as the Arc address field gets.
+        for (mux::DependencyObject d = from; d; d = muxm::VisualTreeHelper::GetParent(d)) {
+            auto fe = d.try_as<mux::FrameworkElement>();
+            if (!fe) continue;
+            for (auto const& kv : fe.Resources()) {
+                auto key = kv.Key().try_as<wf::IReference<winrt::hstring>>();
+                if (!key || !kv.Value().try_as<muxm::SolidColorBrush>() || key.Value() == L"NavigationBarBackgroundBrush") continue;
+                auto app = Resource(key.Value().c_str()).try_as<muxm::SolidColorBrush>();
+                if (!app || mine.Resources().HasKey(kv.Key())) continue;
+                mine.Resources().Insert(kv.Key(), app);
+                t_dl.keys.push_back(key.Value());
+            }
+            if (fe.Name() == L"NavigationBarHost") break;
+        }
+        // Theme resources only re-resolve on a theme change: flip it once so the brushes take.
+        mine.RequestedTheme(mux::ElementTheme::Light);
+        mine.RequestedTheme(mux::ElementTheme::Dark);
         muxc::Grid::SetRow(mine, muxc::Grid::GetRow(switcher));
         muxc::Grid::SetRowSpan(mine, 1);
         muxc::Grid::SetColumn(mine, muxc::Grid::GetColumn(switcher));
