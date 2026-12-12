@@ -5407,9 +5407,31 @@ struct DownloadsMoved {
     int row = 0, rowSpan = 1, col = 0, colSpan = 1;
     std::vector<winrt::hstring> keys;  // the app's brushes we gave it, for the toolbar's palette keys it left behind
     bool probed = false;
+    int flyoutConstrain = -1;  // the history pop-up's own ShouldConstrainToRootBounds (-1: not read yet)
 };
 static thread_local DownloadsMoved t_dl;
 static thread_local bool t_dlHas = false;
+// The footer row (the profile switcher's host) made taller for the button's margins; Dia's height to put back.
+struct DownloadsFooter {
+    winrt::weak_ref<mux::FrameworkElement> sw;
+    double saved = 0;
+    bool on = false;
+};
+static thread_local DownloadsFooter t_dlFoot;
+static bool SidebarDocked(const mux::XamlRoot& root);
+
+static muxc::Primitives::FlyoutBase DownloadsFlyout(const mux::FrameworkElement& el) {
+    auto btn = FindVisual(el, [](const mux::DependencyObject& d) { return (bool)d.try_as<muxc::Button>(); }).try_as<muxc::Button>();
+    if (!btn) return nullptr;
+    if (auto f = btn.Flyout()) return f;
+    return muxc::Primitives::FlyoutBase::GetAttachedFlyout(btn);
+}
+
+static void RestoreDownloadsFooter() {
+    if (!t_dlFoot.on) return;
+    t_dlFoot.on = false;
+    if (auto sw = t_dlFoot.sw.get()) sw.Height(t_dlFoot.saved);
+}
 
 static void ReturnDownloads() {
     if (!t_dlHas) return;
@@ -5430,6 +5452,8 @@ static void ReturnDownloads() {
         for (auto& k : t_dl.keys)
             if (el.Resources().HasKey(winrt::box_value(k))) el.Resources().Remove(winrt::box_value(k));
         t_dl.keys.clear();
+        if (t_dl.flyoutConstrain >= 0)
+            if (auto f = DownloadsFlyout(el)) f.ShouldConstrainToRootBounds(t_dl.flyoutConstrain != 0);
         el.ClearValue(mux::FrameworkElement::RequestedThemeProperty());
         if (auto from = t_dl.from.get()) from.Children().InsertAt((std::min)(t_dl.index, from.Children().Size()), el);
         Log("downloads: button back in the toolbar");
@@ -5437,17 +5461,45 @@ static void ReturnDownloads() {
     }
 }
 
-// Centered under the Dia logo (AppMenuButton) and on the footer row, once the button has a size.
+// Under the Dia logo (AppMenuButton): its middle in line with the logo's, and as far from the bottom of the
+// sidebar as the logo is from the top, with the footer made tall enough to hold that. Measured from the
+// logo each time, as it sits differently when the sidebar floats.
 static void PlaceDownloads(const mux::FrameworkElement& el, const muxc::Grid& footer, const mux::FrameworkElement& switcher) {
     double w = el.ActualWidth(), h = el.ActualHeight();
     if (w < 1 || h < 1) return;
-    double cx = 15 + w / 2;
-    if (auto logo = FindByName(footer, L"AppMenuButton"); logo && logo.ActualWidth() > 0)
-        cx = logo.TransformToVisual(footer).TransformPoint({(float)(logo.ActualWidth() / 2), 0}).X;
-    double rowH = switcher.ActualHeight() > 0 ? switcher.ActualHeight() : 38;
-    mux::Thickness m{cx - w / 2, 0, 0, (std::max)(0.0, (rowH - h) / 2)};
+    double cx = 15 + w / 2, gap = 11;
+    if (auto logo = FindByName(footer, L"AppMenuButton"); logo && logo.ActualWidth() > 0 && logo.ActualHeight() > 0) {
+        auto at = logo.TransformToVisual(footer).TransformPoint({0, 0});
+        cx = at.X + logo.ActualWidth() / 2;
+        gap = (std::max)(2.0, (double)at.Y);
+    }
+    mux::Thickness m{cx - w / 2, 0, 0, gap};
     auto cur = el.Margin();
     if (std::abs(cur.Left - m.Left) > 0.5 || std::abs(cur.Bottom - m.Bottom) > 0.5) el.Margin(m);
+    // The footer: the button and its margin above and below. (The Media card sits on top of it.)
+    double want = h + 2 * gap;
+    if (!t_dlFoot.on) {
+        t_dlFoot.sw = winrt::make_weak(switcher);
+        t_dlFoot.saved = switcher.Height();
+        t_dlFoot.on = true;
+    }
+    if (std::abs(switcher.Height() - want) > 0.5 || std::isnan(switcher.Height())) switcher.Height(want);
+}
+
+// With the sidebar floating, Dia shows it in a window of its own, over Dia's: the history pop-up, inside
+// Dia's window, would open behind it. A windowed pop-up (not bound to the window) opens after, on top.
+static void TuneDownloadsFlyout(const mux::FrameworkElement& el, const mux::XamlRoot& root) {
+    try {
+        auto f = DownloadsFlyout(el);
+        if (!f) return;
+        if (t_dl.flyoutConstrain < 0) t_dl.flyoutConstrain = f.ShouldConstrainToRootBounds() ? 1 : 0;
+        bool want = SidebarDocked(root) ? t_dl.flyoutConstrain != 0 : false;
+        if (f.ShouldConstrainToRootBounds() != want) {
+            f.ShouldConstrainToRootBounds(want);
+            Log("downloads: history pop-up %s", want ? "in the window" : "in its own window");
+        }
+    } catch (...) {
+    }
 }
 
 // What's under the button's middle and in its way, once: why it doesn't react, if it doesn't.
@@ -5480,6 +5532,7 @@ static void ProbeDownloads(const mux::FrameworkElement& el, const muxc::Grid& fo
 static void UpdateDownloadsInSidebar() {
     if (!Engine_TweakOn(L"downloadsInSidebar")) {
         ReturnDownloads();
+        RestoreDownloadsFooter();
         return;
     }
     try {
@@ -5512,6 +5565,7 @@ static void UpdateDownloadsInSidebar() {
             if (have) {  // keep it on the footer's row, whatever Dia does to the sidebar's layout
                 if (muxc::Grid::GetRow(have) != muxc::Grid::GetRow(switcher)) muxc::Grid::SetRow(have, muxc::Grid::GetRow(switcher));
                 PlaceDownloads(have, footer, switcher);
+                TuneDownloadsFlyout(have, root);
                 if (!t_dl.probed && have.ActualWidth() >= 1) t_dl.probed = true, ProbeDownloads(have, footer);
             }
             return;
