@@ -9643,7 +9643,8 @@ static void UpdatePlaceholderRound() {
         if (!b || b.Visibility() != mux::Visibility::Visible || b.ActualWidth() < 1) continue;
         if (b.CornerRadius().TopLeft >= 1) continue;
         CardRounded s;
-        s.el = winrt::make_weak(b), s.saved = b.CornerRadius();
+        mux::FrameworkElement fe = b;
+        s.el = winrt::make_weak(fe), s.saved = b.CornerRadius();
         t_cardRound.push_back(s);
         b.CornerRadius({7, 7, 7, 7});
         Log("card round: loading page placeholder");
