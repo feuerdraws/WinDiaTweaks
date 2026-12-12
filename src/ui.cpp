@@ -9478,6 +9478,7 @@ static bool HasFill(const mux::FrameworkElement& fe) {
 // pass (Dia gives a freshly built split pane its outline a moment after it exists), and one that gains an
 // outline after we rounded it is put back.
 static thread_local std::set<void*> t_cardSeenPrev, t_cardSeenNow;
+static thread_local bool t_splitNow = false;  // two or more page windows were showing on the last pass
 
 static void RoundUnderCard(const mux::DependencyObject& d, const CardRect& c, int depth) {
     if (!d || depth > 12) return;
@@ -9496,7 +9497,9 @@ static void RoundUnderCard(const mux::DependencyObject& d, const CardRect& c, in
                                 at.Y >= c.y - 45)) {
                 bool paint = !paneW || HasFill(fe);
                 void* key = winrt::get_abi(fe);
-                bool settled = t_cardSeenPrev.count(key) != 0;
+                // The wait only protects a split view's focus highlight; the loading placeholder lives for less
+                // than one pass, so it can't wait at all.
+                bool settled = placeholder || !t_splitNow || t_cardSeenPrev.count(key) != 0;
                 if (paint) t_cardSeenNow.insert(key);
                 if (auto rc = fe.try_as<muxsh::Rectangle>()) {
                     if (paint && settled && rc.RadiusX() < 1 && !HasOutline(fe)) {
@@ -9587,6 +9590,7 @@ static void UpdateCardRound() {
         for (auto const& host : PageContentHosts())
             if (host.XamlRoot() == surf.XamlRoot()) RoundUnderCard(host, c, 0);
     }
+    size_t pagesAll = 0;
     // Split view: each pane has its own background behind its page window; round those that cover a
     // page window exactly too.
     for (auto const& host : PageContentHosts()) {
@@ -9611,6 +9615,7 @@ static void UpdateCardRound() {
             c.pages.push_back(wr);
             return TRUE;
         }, (LPARAM)&cx);
+        pagesAll += cx.pages.size();
         for (auto& wr : cx.pages) {
             CardRect c{(wr.left - o.x) / sc, (wr.top - o.y) / sc, (wr.right - wr.left) / sc, (wr.bottom - wr.top) / sc, 7};
             RoundUnderCard(host, c, 0);
@@ -9626,6 +9631,24 @@ static void UpdateCardRound() {
     }
     t_cardSeenPrev = std::move(t_cardSeenNow);
     t_cardSeenNow.clear();
+    t_splitNow = pagesAll >= 2;
+}
+
+// What Dia shows while a new tab loads (DelayedSwitchPlaceholder, a dark Border over the page) comes and
+// goes within a fraction of a second, faster than the card pass runs: round it on every tick.
+static void UpdatePlaceholderRound() {
+    if (!TopRoundWanted()) return;
+    for (auto h : FindNodes(L"DelayedSwitchPlaceholder")) {
+        auto b = Obj<muxc::Border>(h);
+        if (!b || b.Visibility() != mux::Visibility::Visible || b.ActualWidth() < 1) continue;
+        if (b.CornerRadius().TopLeft >= 1) continue;
+        CardRounded s;
+        mux::FrameworkElement fe = b;
+        s.el = winrt::make_weak(fe), s.saved = b.CornerRadius();
+        t_cardRound.push_back(s);
+        b.CornerRadius({7, 7, 7, 7});
+        Log("card round: loading page placeholder");
+    }
 }
 
 // Peek's dim should cover the page the way the card does: with the card's rounded corners, and not over a
@@ -10098,6 +10121,7 @@ bool Ui_Tick() {
         // Every tick, not every third: a new tab's about:blank page window is only there for a moment.
         stage = "pageTopCorners";
         UpdatePageTopCorners();
+        UpdatePlaceholderRound();
         stage = "downloads";
         UpdateDownloadsPopup();
         if (tick % 5 == 0) {
