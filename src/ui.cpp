@@ -5525,6 +5525,12 @@ static void TuneDownloadsFlyout(const mux::FrameworkElement& el, const mux::Xaml
     }
 }
 
+static std::wstring WinClass(HWND w) {
+    wchar_t c[96]{};
+    if (w) GetClassNameW(w, c, ARRAYSIZE(c));
+    return std::wstring(c);
+}
+
 // What stands between the pointer and the button, as the sidebar docks and floats: logged when it changes.
 static void LogDownloadsState(const mux::FrameworkElement& el, const mux::XamlRoot& root) {
     static thread_local std::wstring last;
@@ -5576,6 +5582,30 @@ static void LogDownloadsState(const mux::FrameworkElement& el, const mux::XamlRo
                     (void*)under, name(under).c_str(), ur.left, ur.top, ur.right - ur.left, ur.bottom - ur.top, pt.x, pt.y, name(top).c_str(),
                     (int)hit);
             }
+        }
+        // The window Windows really has under the mouse while it rests on the button (whatever the XAML says).
+        static thread_local std::wstring lastUnder;
+        static thread_local int shown = 0;
+        POINT cp;
+        if (HWND top = TopWindowFor(root); top && GetCursorPos(&cp) && shown < 30) {
+            double sc = root.RasterizationScale();
+            auto at = el.TransformToVisual(nullptr).TransformPoint({0, 0});
+            POINT o{0, 0};
+            ClientToScreen(top, &o);
+            double l = o.x + at.X * sc, t = o.y + at.Y * sc;
+            if (cp.x >= l && cp.x <= l + el.ActualWidth() * sc && cp.y >= t && cp.y <= t + el.ActualHeight() * sc) {
+                HWND under = WindowFromPoint(cp);
+                std::wstring k = WinClass(under) + L" in " + WinClass(GetAncestor(under, GA_ROOT));
+                if (k != lastUnder) {
+                    lastUnder = k, shown++;
+                    RECT r{};
+                    if (under) GetWindowRect(under, &r);
+                    Log("downloads: mouse on the button at %ld,%ld: Windows has %p %ls (%ld,%ld %ldx%ld) (%s, window %s)", cp.x, cp.y, (void*)under,
+                        k.c_str(), r.left, r.top, r.right - r.left, r.bottom - r.top, SidebarDocked(root) ? "docked" : "floating",
+                        IsZoomed(top) ? "maximized" : "windowed");
+                }
+            } else
+                lastUnder.clear();
         }
     } catch (...) {
     }
