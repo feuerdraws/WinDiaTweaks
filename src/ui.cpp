@@ -5709,6 +5709,30 @@ static void ProbeDownloads(const mux::FrameworkElement& el, const muxc::Grid& fo
                            if (!top || count++ >= 12) return;
                            auto pt = e.GetCurrentPoint(top).Position();
                            Log("downloads: root saw the pointer leave the window at %.0f,%.0f (%s)", pt.X, pt.Y, SidebarDocked(root) ? "docked" : "floating");
+                           // Every window Windows stacks over the cursor, top first: who took the pointer?
+                           static thread_local int stacks = 0;
+                           POINT cp;
+                           if (stacks < 8 && GetCursorPos(&cp)) {
+                               stacks++;
+                               struct Ctx { POINT p; int n; } ctx{cp, 0};
+                               Log("downloads: windows over the cursor at %ld,%ld:", cp.x, cp.y);
+                               EnumWindows(
+                                   [](HWND w, LPARAM l) -> BOOL {
+                                       auto* c = (Ctx*)l;
+                                       RECT r;
+                                       if (!IsWindowVisible(w) || !GetWindowRect(w, &r) || !PtInRect(&r, c->p)) return TRUE;
+                                       DWORD pid = 0;
+                                       GetWindowThreadProcessId(w, &pid);
+                                       wchar_t cls[96]{}, title[64]{};
+                                       GetClassNameW(w, cls, ARRAYSIZE(cls));
+                                       GetWindowTextW(w, title, ARRAYSIZE(title));
+                                       LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+                                       Log("downloads:   %p '%ls' \"%ls\" (%ld,%ld %ldx%ld) pid %lu%ls%ls", (void*)w, cls, title, r.left, r.top, r.right - r.left,
+                                           r.bottom - r.top, pid, (ex & WS_EX_TOPMOST) ? L" topmost" : L"", (ex & WS_EX_TRANSPARENT) ? L" transparent" : L"");
+                                       return ++c->n < 8;
+                                   },
+                                   (LPARAM)&ctx);
+                           }
                        })),
                        true);
     el.AddHandler(mux::UIElement::PointerEnteredEvent(),
