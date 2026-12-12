@@ -5420,6 +5420,7 @@ struct DownloadsFooter {
 };
 static thread_local DownloadsFooter t_dlFoot;
 static bool SidebarDocked(const mux::XamlRoot& root);
+static HWND TopWindowFor(const mux::XamlRoot& root);
 
 static muxc::Primitives::FlyoutBase DownloadsFlyout(const mux::FrameworkElement& el) {
     auto btn = FindVisual(el, [](const mux::DependencyObject& d) { return (bool)d.try_as<muxc::Button>(); }).try_as<muxc::Button>();
@@ -5540,7 +5541,31 @@ static void LogDownloadsState(const mux::FrameworkElement& el, const mux::XamlRo
         }
         std::wstring now = std::wstring(SidebarDocked(root) ? L"docked" : L"floating") + L" disabled by: " + (off.empty() ? L"nothing" : off) +
                            L"; not hit testable: " + (noHit.empty() ? L"nothing" : noHit);
-        if (now != last) last = now, Log("downloads: %ls", now.c_str());
+        if (now != last) {
+            last = now;
+            Log("downloads: %ls", now.c_str());
+            // And what Windows itself puts under the button's middle: the window there, and what the top
+            // window answers to a hit test at that point (HTCLIENT 1, HTCAPTION 2, ...).
+            if (HWND top = TopWindowFor(root)) {
+                double sc = root.RasterizationScale();
+                auto mid = el.TransformToVisual(nullptr).TransformPoint({(float)(el.ActualWidth() / 2), (float)(el.ActualHeight() / 2)});
+                POINT pt{(LONG)(mid.X * sc), (LONG)(mid.Y * sc)};
+                ClientToScreen(top, &pt);
+                auto name = [](HWND w) {
+                    wchar_t c[96]{};
+                    if (w) GetClassNameW(w, c, ARRAYSIZE(c));
+                    return std::wstring(c);
+                };
+                HWND under = WindowFromPoint(pt);
+                DWORD_PTR hit = 0;
+                SendMessageTimeoutW(top, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y), SMTO_ABORTIFHUNG, 100, &hit);
+                RECT ur{};
+                if (under) GetWindowRect(under, &ur);
+                Log("downloads: Windows has %p '%ls' (%ld,%ld %ldx%ld) under the button at %ld,%ld; top window '%ls' says hit test %d",
+                    (void*)under, name(under).c_str(), ur.left, ur.top, ur.right - ur.left, ur.bottom - ur.top, pt.x, pt.y, name(top).c_str(),
+                    (int)hit);
+            }
+        }
     } catch (...) {
     }
 }
