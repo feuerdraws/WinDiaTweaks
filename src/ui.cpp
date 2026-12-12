@@ -5461,23 +5461,34 @@ static void ReturnDownloads() {
     }
 }
 
-// Under the Dia logo (AppMenuButton): its middle in line with the logo's, and as far from the bottom of the
-// sidebar as the logo is from the top, with the footer made tall enough to hold that. Measured from the
-// logo each time, as it sits differently when the sidebar floats.
+// Under the Dia logo (AppMenuButton): the visible square of the button (its BackgroundRect, which is what
+// lights up on hover) centered on the logo's, so it's as far from the left of the sidebar as the logo's is.
+// That distance is then also its distance from the bottom, and the footer is made tall enough for the same
+// distance above it. Measured each time, as the sidebar sits differently when it floats.
 static void PlaceDownloads(const mux::FrameworkElement& el, const muxc::Grid& footer, const mux::FrameworkElement& switcher) {
     double w = el.ActualWidth(), h = el.ActualHeight();
     if (w < 1 || h < 1) return;
-    double cx = 15 + w / 2, gap = 11;
-    if (auto logo = FindByName(footer, L"AppMenuButton"); logo && logo.ActualWidth() > 0 && logo.ActualHeight() > 0) {
-        auto at = logo.TransformToVisual(footer).TransformPoint({0, 0});
-        cx = at.X + logo.ActualWidth() / 2;
-        gap = (std::max)(2.0, (double)at.Y);
+    // The square that is drawn, in the button's own coordinates.
+    double rx = 0, ry = 0, rw = w, rh = h;
+    if (auto rect = FindByName(el, L"BackgroundRect"); rect && rect.ActualWidth() > 0 && rect.ActualHeight() > 0) {
+        auto at = rect.TransformToVisual(el).TransformPoint({0, 0});
+        rx = at.X, ry = at.Y, rw = rect.ActualWidth(), rh = rect.ActualHeight();
     }
-    mux::Thickness m{cx - w / 2, 0, 0, gap};
+    // The logo's own square, in the footer's coordinates.
+    double logoLeft = 11.2, logoW = rw;
+    if (auto logo = FindByName(footer, L"AppMenuButton"); logo && logo.ActualWidth() > 0) {
+        auto sq = FindByName(logo, L"BackgroundBorder");
+        auto src = sq && sq.ActualWidth() > 0 ? sq : mux::FrameworkElement(logo);
+        logoLeft = src.TransformToVisual(footer).TransformPoint({0, 0}).X;
+        logoW = src.ActualWidth();
+    }
+    double gap = (std::max)(2.0, logoLeft + (logoW - rw) / 2);  // the visible left margin: also the bottom and top ones
+    double bottom = (std::max)(0.0, gap - (h - ry - rh));
+    mux::Thickness m{gap - rx, 0, 0, bottom};
     auto cur = el.Margin();
     if (std::abs(cur.Left - m.Left) > 0.5 || std::abs(cur.Bottom - m.Bottom) > 0.5) el.Margin(m);
-    // The footer: the button and its margin above and below. (The Media card sits on top of it.)
-    double want = h + 2 * gap;
+    // The footer: the gap above the square, the button, and the gap below. (The Media card sits on top of it.)
+    double want = gap - ry + h + bottom;
     if (!t_dlFoot.on) {
         t_dlFoot.sw = winrt::make_weak(switcher);
         t_dlFoot.saved = switcher.Height();
