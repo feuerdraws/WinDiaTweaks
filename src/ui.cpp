@@ -5674,6 +5674,20 @@ static void ProbeDownloads(const mux::FrameworkElement& el, const muxc::Grid& fo
                            auto pt = e.GetCurrentPoint(top).Position();
                            auto at = b.TransformToVisual(top).TransformPoint({0, 0});
                            bool inside = pt.X >= at.X && pt.X <= at.X + b.ActualWidth() && pt.Y >= at.Y && pt.Y <= at.Y + b.ActualHeight();
+                           // A map of where the root sees the pointer in the bottom left corner: one line for each 24 DIP cell.
+                           {
+                               static thread_local std::set<long long> cells;
+                               auto rf = top.try_as<mux::FrameworkElement>();
+                               double h = rf ? rf.ActualHeight() : 0;
+                               if (h > 0 && pt.X < 200 && pt.Y > h - 200 && cells.size() < 60) {
+                                   long long key = (long long)(pt.X / 24) * 1000 + (long long)((h - pt.Y) / 24) + (SidebarDocked(root) ? 100000000 : 0);
+                                   if (cells.insert(key).second) {
+                                       auto s2 = e.OriginalSource().try_as<mux::FrameworkElement>();
+                                       Log("downloads: root map: %s pointer at %.0f,%.0f (%.0f up from the bottom) over %ls '%ls'", SidebarDocked(root) ? "docked" : "floating", pt.X,
+                                           pt.Y, h - pt.Y, s2 ? winrt::get_class_name(s2).c_str() : L"?", s2 ? s2.Name().c_str() : L"");
+                                   }
+                               }
+                           }
                            if (inside == wasInside) return;
                            wasInside = inside, count++;
                            auto src = e.OriginalSource().try_as<mux::FrameworkElement>();
@@ -5685,6 +5699,16 @@ static void ProbeDownloads(const mux::FrameworkElement& el, const muxc::Grid& fo
                            Log("downloads: root saw the pointer %s the button at %.0f,%.0f (%s) over %ls '%ls'; captures on the root: %u", inside ? "enter" : "leave",
                                pt.X, pt.Y, SidebarDocked(root) ? "docked" : "floating", src ? winrt::get_class_name(src).c_str() : L"?",
                                src ? src.Name().c_str() : L"", caps);
+                       })),
+                       true);
+    if (auto top = root.Content(); top)
+        top.AddHandler(mux::UIElement::PointerExitedEvent(),
+                       winrt::box_value(mux::Input::PointerEventHandler([root](wf::IInspectable const& sender, mux::Input::PointerRoutedEventArgs const& e) {
+                           static thread_local int count = 0;
+                           auto top = sender.try_as<mux::UIElement>();
+                           if (!top || count++ >= 12) return;
+                           auto pt = e.GetCurrentPoint(top).Position();
+                           Log("downloads: root saw the pointer leave the window at %.0f,%.0f (%s)", pt.X, pt.Y, SidebarDocked(root) ? "docked" : "floating");
                        })),
                        true);
     el.AddHandler(mux::UIElement::PointerEnteredEvent(),
