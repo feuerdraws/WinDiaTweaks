@@ -5390,6 +5390,110 @@ static void UpdateDownloadsPopup() {
     });
 }
 
+// --- Move Downloads to the sidebar: Dia's Downloads button (DownloadsHost, shown only once there are
+// downloads) leaves the toolbar for the bottom left corner of the sidebar, mirroring the Dia logo at the top
+// left. It lives in the sidebar's main grid (SpacePagingRoot, which also holds the profile switcher at the
+// bottom), so it follows the sidebar when that is hidden and floats over the page. Dia keeps a toolbar for
+// every tab, each with its own button: the one in the toolbar on screen is the one borrowed, and the
+// previous tab's goes back (like the Arc URL bar does with its controls). Dia's own Visibility for it is
+// left alone, so it still only shows when there is something to show.
+struct DownloadsMoved {
+    winrt::weak_ref<mux::FrameworkElement> el;
+    winrt::weak_ref<muxc::Panel> from;
+    uint32_t index = 0;
+    mux::Thickness margin{};
+    mux::HorizontalAlignment halign{};
+    mux::VerticalAlignment valign{};
+    int row = 0, rowSpan = 1, col = 0, colSpan = 1;
+};
+static thread_local DownloadsMoved t_dl;
+static thread_local bool t_dlHas = false;
+
+static void ReturnDownloads() {
+    if (!t_dlHas) return;
+    t_dlHas = false;
+    auto el = t_dl.el.get();
+    if (!el) return;
+    try {
+        auto cur = muxm::VisualTreeHelper::GetParent(el).try_as<muxc::Panel>();
+        uint32_t i;
+        if (cur && cur.Children().IndexOf(el, i)) cur.Children().RemoveAt(i);
+        el.Margin(t_dl.margin);
+        el.HorizontalAlignment(t_dl.halign);
+        el.VerticalAlignment(t_dl.valign);
+        muxc::Grid::SetRow(el, t_dl.row);
+        muxc::Grid::SetRowSpan(el, t_dl.rowSpan);
+        muxc::Grid::SetColumn(el, t_dl.col);
+        muxc::Grid::SetColumnSpan(el, t_dl.colSpan);
+        if (auto from = t_dl.from.get()) from.Children().InsertAt((std::min)(t_dl.index, from.Children().Size()), el);
+        Log("downloads: button back in the toolbar");
+    } catch (...) {
+    }
+}
+
+static void UpdateDownloadsInSidebar() {
+    if (!Engine_TweakOn(L"downloadsInSidebar")) {
+        ReturnDownloads();
+        return;
+    }
+    try {
+        // The sidebar's footer: the profile switcher's row in the sidebar's main grid.
+        muxc::Grid footer{nullptr};
+        mux::FrameworkElement switcher{nullptr};
+        for (auto h : FindNodes(L"SpaceSwitcherHost")) {
+            auto fe = Obj<mux::FrameworkElement>(h);
+            if (!fe) continue;
+            if (auto g = muxm::VisualTreeHelper::GetParent(fe).try_as<muxc::Grid>()) {
+                footer = g, switcher = fe;
+                break;
+            }
+        }
+        if (!footer) return;
+        auto root = footer.XamlRoot();
+        // The toolbar on screen (the first, in split view) and its button.
+        mux::FrameworkElement mine{nullptr};
+        for (auto h : FindNodes(L"NavigationBarContent")) {
+            auto bar = Obj<mux::FrameworkElement>(h);
+            if (!bar || bar.XamlRoot() != root || !ShownOnScreen(bar)) continue;
+            if (auto dl = FindByName(bar, L"DownloadsHost")) {
+                mine = dl;
+                break;
+            }
+        }
+        auto have = t_dlHas ? t_dl.el.get() : nullptr;
+        if (have && (muxm::VisualTreeHelper::GetParent(have) != footer)) have = nullptr, t_dlHas = false;  // (Dia took it back)
+        if (!mine || mine == have) {
+            if (have) {  // keep it on the footer's row, whatever Dia does to the sidebar's layout
+                if (muxc::Grid::GetRow(have) != muxc::Grid::GetRow(switcher)) muxc::Grid::SetRow(have, muxc::Grid::GetRow(switcher));
+            }
+            return;
+        }
+        ReturnDownloads();  // the previous tab's
+        auto from = muxm::VisualTreeHelper::GetParent(mine).try_as<muxc::Panel>();
+        uint32_t idx;
+        if (!from || !from.Children().IndexOf(mine, idx)) return;
+        t_dl = DownloadsMoved{winrt::make_weak(mine), winrt::make_weak(from), idx, mine.Margin(), mine.HorizontalAlignment(),
+                              mine.VerticalAlignment(), muxc::Grid::GetRow(mine), muxc::Grid::GetRowSpan(mine),
+                              muxc::Grid::GetColumn(mine), muxc::Grid::GetColumnSpan(mine)};
+        t_dlHas = true;
+        from.Children().RemoveAt(idx);
+        // Centered on the footer's row (38 px: the profile switcher's), 15 px from the left: its middle sits
+        // under the Dia logo's.
+        mine.HorizontalAlignment(mux::HorizontalAlignment::Left);
+        mine.VerticalAlignment(mux::VerticalAlignment::Bottom);
+        double rowH = switcher.ActualHeight() > 0 ? switcher.ActualHeight() : 38;
+        mine.Margin({15, 0, 0, (std::max)(0.0, (rowH - 32) / 2)});
+        muxc::Grid::SetRow(mine, muxc::Grid::GetRow(switcher));
+        muxc::Grid::SetRowSpan(mine, 1);
+        muxc::Grid::SetColumn(mine, muxc::Grid::GetColumn(switcher));
+        muxc::Grid::SetColumnSpan(mine, muxc::Grid::GetColumnSpan(switcher));
+        footer.Children().Append(mine);
+        Log("downloads: button moved to the sidebar");
+    } catch (winrt::hresult_error const& e) {
+        Log("downloads: move failed (%08x)", (unsigned)e.code().value);
+    }
+}
+
 // --- Hide tab hover card: the card (title, site, pin/bookmark/... buttons) Dia shows when the pointer
 // rests on a tab or pinned tab. It's a flyout whose content holds TitleText, SubtitleText and
 // ActionsRow; its FlyoutPresenter is collapsed, so nothing is drawn and nothing can be clicked.
@@ -10124,6 +10228,7 @@ bool Ui_Tick() {
         UpdatePlaceholderRound();
         stage = "downloads";
         UpdateDownloadsPopup();
+        UpdateDownloadsInSidebar();
         if (tick % 5 == 0) {
             stage = "settings";
             ScanForSettings();
