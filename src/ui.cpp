@@ -5865,7 +5865,7 @@ struct SidebarLook {
     mux::Thickness border{};
     winrt::Windows::UI::Color borderColor{};
 };
-static thread_local SidebarLook t_look;
+static thread_local SidebarLook t_sbLook;
 
 static void LearnSidebarLook(const mux::FrameworkElement& sb) {
     static thread_local int logs = 0;
@@ -5892,14 +5892,14 @@ static void LearnSidebarLook(const mux::FrameworkElement& sb) {
         if (logs++ < 24)
             Log("sidebar look %d: %ls '%ls' bg %ls radius %.1f border %.1f %ls", i, winrt::get_class_name(d).c_str(), fe ? fe.Name().c_str() : L"",
                 brushText(bg).c_str(), cr.TopLeft, bt.Left, brushText(bb).c_str());
-        if (!t_look.valid && cr.TopLeft > 1) {
-            t_look.radius = cr;
-            t_look.valid = true;
+        if (!t_sbLook.valid && cr.TopLeft > 1) {
+            t_sbLook.radius = cr;
+            t_sbLook.valid = true;
         }
-        if (auto sc = bb ? bb.try_as<muxm::SolidColorBrush>() : nullptr; sc && bt.Left > 0 && t_look.border.Left == 0) {
-            t_look.border = bt;
-            t_look.borderColor = sc.Color();
-            t_look.borderColor.A = (uint8_t)(sc.Color().A * sc.Opacity());
+        if (auto sc = bb ? bb.try_as<muxm::SolidColorBrush>() : nullptr; sc && bt.Left > 0 && t_sbLook.border.Left == 0) {
+            t_sbLook.border = bt;
+            t_sbLook.borderColor = sc.Color();
+            t_sbLook.borderColor.A = (uint8_t)(sc.Color().A * sc.Opacity());
         }
     }
 }
@@ -5920,7 +5920,7 @@ static void ProbeSidebarStates() {
             last[winrt::get_abi(sb)] = state;
             const char* names[] = {"closed", "floating", "docked"};
             Log("sidebar state: %s", names[state]);
-            if (state == 1 && !t_look.valid) {
+            if (state == 1 && !t_sbLook.valid) {
                 LearnSidebarLook(sb);
                 for (auto fh : FindNodes(L"SidebarFloatingSurface"))
                     if (auto fs = Obj<mux::FrameworkElement>(fh)) LearnSidebarLook(fs);
@@ -6069,17 +6069,17 @@ static void StyleToast(const mux::XamlRoot& root, const mux::FrameworkElement& d
     ab.TintOpacity(0.88);
     ab.FallbackColor(tint);
     t.box.Background(ab);
-    t.box.CornerRadius(t_look.valid ? t_look.radius : mux::CornerRadius{10, 10, 10, 10});
-    if (t_look.border.Left > 0) {
-        t.box.BorderThickness(t_look.border);
-        t.box.BorderBrush(muxm::SolidColorBrush(t_look.borderColor));
+    t.box.CornerRadius(t_sbLook.valid ? t_sbLook.radius : mux::CornerRadius{10, 10, 10, 10});
+    if (t_sbLook.border.Left > 0) {
+        t.box.BorderThickness(t_sbLook.border);
+        t.box.BorderBrush(muxm::SolidColorBrush(t_sbLook.borderColor));
     } else {
         t.box.BorderThickness({1, 1, 1, 1});
         t.box.BorderBrush(muxm::SolidColorBrush(winrt::Windows::UI::ColorHelper::FromArgb(0x30, 0xff, 0xff, 0xff)));
     }
     if (t.styleLogs++ < 3)
         Log("toast: look: profile #%02x%02x%02x radius %.1f (%s), outline %.1f (%s), highlight %.0f", p.R, p.G, p.B, t.box.CornerRadius().TopLeft,
-            t_look.valid ? "from the sidebar" : "guessed", t.box.BorderThickness().Left, t_look.border.Left > 0 ? "from the sidebar" : "guessed", hs);
+            t_sbLook.valid ? "from the sidebar" : "guessed", t.box.BorderThickness().Left, t_sbLook.border.Left > 0 ? "from the sidebar" : "guessed", hs);
 }
 
 static const wchar_t* FocusName(const mux::XamlRoot& root) {
