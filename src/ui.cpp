@@ -5858,6 +5858,52 @@ static void CutCaptionHoleForDownloads(const mux::FrameworkElement& el, const mu
     if (ctx.cut && logged++ < 8) Log("downloads: cut %d hole(s) out of Dia's sidebar drag window (the button and %d pop-up(s))", (int)holes.size(), (int)holes.size() - 1);
 }
 
+// The sidebar's corner radius and outline, learned from the popup Dia floats it in (for the download box).
+struct SidebarLook {
+    bool valid = false;
+    mux::CornerRadius radius{};
+    mux::Thickness border{};
+    winrt::Windows::UI::Color borderColor{};
+};
+static thread_local SidebarLook t_look;
+
+static void LearnSidebarLook(const mux::FrameworkElement& sb) {
+    static thread_local int logs = 0;
+    auto brushText = [](const muxm::Brush& b) -> std::wstring {
+        if (!b) return L"(none)";
+        if (auto sc = b.try_as<muxm::SolidColorBrush>()) {
+            wchar_t t[96];
+            swprintf_s(t, L"#%02x%02x%02x%02x op %.2f", sc.Color().A, sc.Color().R, sc.Color().G, sc.Color().B, sc.Opacity());
+            return t;
+        }
+        return std::wstring(winrt::get_class_name(b));
+    };
+    mux::DependencyObject d = sb;
+    for (int i = 0; d && i < 9; i++, d = muxm::VisualTreeHelper::GetParent(d)) {
+        if (d.try_as<muxc::Primitives::Popup>()) break;
+        muxm::Brush bg{nullptr}, bb{nullptr};
+        mux::CornerRadius cr{};
+        mux::Thickness bt{};
+        if (auto b = d.try_as<muxc::Border>()) bg = b.Background(), bb = b.BorderBrush(), cr = b.CornerRadius(), bt = b.BorderThickness();
+        else if (auto g = d.try_as<muxc::Grid>()) bg = g.Background(), cr = g.CornerRadius();
+        else if (auto c = d.try_as<muxc::Control>()) bg = c.Background(), bb = c.BorderBrush(), cr = c.CornerRadius(), bt = c.BorderThickness();
+        else continue;
+        auto fe = d.try_as<mux::FrameworkElement>();
+        if (logs++ < 24)
+            Log("sidebar look %d: %ls '%ls' bg %ls radius %.1f border %.1f %ls", i, winrt::get_class_name(d).c_str(), fe ? fe.Name().c_str() : L"",
+                brushText(bg).c_str(), cr.TopLeft, bt.Left, brushText(bb).c_str());
+        if (!t_look.valid && cr.TopLeft > 1) {
+            t_look.radius = cr;
+            t_look.valid = true;
+        }
+        if (auto sc = bb ? bb.try_as<muxm::SolidColorBrush>() : nullptr; sc && bt.Left > 0 && t_look.border.Left == 0) {
+            t_look.border = bt;
+            t_look.borderColor = sc.Color();
+            t_look.borderColor.A = (uint8_t)(sc.Color().A * sc.Opacity());
+        }
+    }
+}
+
 // (Temporary) What Dia's sidebar looks like in each of its states (closed, floating out on hover, docked),
 // logged when the state changes: how the floating one is opened and what the left-edge hover zone is.
 static void ProbeSidebarStates() {
@@ -5874,6 +5920,11 @@ static void ProbeSidebarStates() {
             last[winrt::get_abi(sb)] = state;
             const char* names[] = {"closed", "floating", "docked"};
             Log("sidebar state: %s", names[state]);
+            if (state == 1 && !t_look.valid) {
+                LearnSidebarLook(sb);
+                for (auto fh : FindNodes(L"SidebarFloatingSurface"))
+                    if (auto fs = Obj<mux::FrameworkElement>(fh)) LearnSidebarLook(fs);
+            }
             static thread_local bool detailed[3] = {false, false, false};
             if (detailed[state]) continue;
             detailed[state] = true;
@@ -5922,30 +5973,36 @@ static void ProbeSidebarStates() {
     }
 }
 
-// A download starts while the sidebar is closed: a small box looking like the sidebar (its tint, corners and
-// outline) slides in at the bottom left with the download icon and a progress ring, as in Zen. It stays for at
-// least 1.5 s and while the pointer is on it or its history pop-up is open, then slides back out. When the
-// download finishes it comes in again (or stays) and opens the history pop-up. A pop-up of ours (in the window,
-// so it slides out from the window's edge), since Dia's floating sidebar can't be opened from here.
+// Downloads: (1) with the sidebar closed, when a download starts a small box cut from the sidebar's look slides
+// in at the bottom left with the download icon and a progress ring, as in Zen. It stays for at least 1.5 s and
+// while the pointer is on it or its history pop-up is open, then slides back out. (2) When a download finishes
+// the history pop-up opens by itself, from the box (which comes in, or stays) or from the button when the sidebar
+// is showing, and goes after a few seconds unless the pointer has been on it (then only a click outside closes it).
+// The box is a pop-up of ours (in the window, so it slides out from the window's edge), since Dia's floating
+// sidebar can't be opened from here.
 namespace muxa = winrt::Microsoft::UI::Xaml::Media::Animation;
 
 struct DownloadToast {
     muxc::Primitives::Popup popup{nullptr};
     muxc::Border box{nullptr}, hover{nullptr};
+    muxc::Button sink{nullptr};  // (takes focus before the pop-up opens, so closing it doesn't hand focus back into the closed sidebar)
     muxc::ProgressRing ring{nullptr};
     muxm::TranslateTransform tr{nullptr};
     muxa::Storyboard sb{nullptr};
     int phase = 0;  // 0 away, 1 here, 3 leaving
-    ULONGLONG minUntil = 0, arrivedAt = 0;
-    ULONGLONG animAt = 0;
+    ULONGLONG minUntil = 0, arrivedAt = 0, animAt = 0, autoAt = 0;
     double animFrom = 0, animTo = 0;
     int animMs = 0;
     bool animLeaving = false;
     bool overBox = false, flyoutOpen = false, pendingOpen = false, wasActive = false;
+    bool autoOpen = false, popHover = false;  // (the pop-up was opened by us after a download; the pointer has been on it)
     int styleLogs = 0;
 };
 static thread_local DownloadToast t_toast;
-static const double kToastW = 52, kToastGap = 10, kToastHostW = 84, kToastOff = -(kToastW + 2 * kToastGap);
+static const double kToastGap = 10, kToastPad = 10, kPopupStay = 4000;
+
+static double ToastHostH() { return t_toast.box.Height() + 2 * kToastGap; }
+static double ToastOff() { return -(t_toast.box.Width() + 2 * kToastGap); }
 
 // Where the box is now (the animation's base value is only set when it ends).
 static double ToastX() {
@@ -5966,8 +6023,7 @@ static void ToastSlide(double from, double to, int ms, bool leaving) {
     da.From(from);
     da.To(to);
     da.Duration(winrt::Microsoft::UI::Xaml::DurationHelper::FromTimeSpan(std::chrono::milliseconds(ms)));
-    da.EnableDependentAnimation(true);
-    da.FillBehavior(muxa::FillBehavior::Stop);
+    da.EnableDependentAnimation(true);  // (holds its end value: letting go would flash the old position)
     muxa::CubicEase ease;
     ease.EasingMode(leaving ? muxa::EasingMode::EaseIn : muxa::EasingMode::EaseOut);
     da.EasingFunction(ease);
@@ -5979,7 +6035,7 @@ static void ToastSlide(double from, double to, int ms, bool leaving) {
     sb.Completed([to, leaving](auto&&, auto&&) {
         auto& t = t_toast;
         if (t.animAt && t.animTo != to) return;  // (another slide took over)
-        t.tr.X(to);  // (so the end stays put when the animation lets go)
+        t.tr.X(to);
         if (leaving && t.phase == 3) {
             t.popup.IsOpen(false);
             t.phase = 0;
@@ -5988,58 +6044,67 @@ static void ToastSlide(double from, double to, int ms, bool leaving) {
     sb.Begin();
 }
 
-// The sidebar's look, from the surface Dia floats it on (readable while it's closed too).
-static void StyleToast(const mux::XamlRoot& root) {
+// The box: sized round the same highlight square as the sidebar's button has, equal margins on all four sides,
+// in the sidebar's look (the window's profile tint over acrylic, its corners and outline).
+static void StyleToast(const mux::XamlRoot& root, const mux::FrameworkElement& dl) {
     auto& t = t_toast;
-    muxc::Border fs{nullptr};
-    for (auto h : FindNodes(L"SidebarFloatingSurface")) {
-        auto b = Obj<muxc::Border>(h);
-        if (b && b.XamlRoot() == root) {
-            fs = b;
-            break;
-        }
-    }
-    muxm::Brush bg{nullptr};
-    if (fs) {
-        if (auto sc = fs.Background().try_as<muxm::SolidColorBrush>()) {
-            if (sc.Color().A) {
-                muxm::SolidColorBrush c(sc.Color());
-                c.Opacity(sc.Opacity());
-                bg = c;
-            }
-        } else if (fs.Background()) {
-            bg = fs.Background();
-        }
-        t.box.CornerRadius(fs.CornerRadius());
-        t.box.BorderThickness(fs.BorderThickness());
-        t.box.BorderBrush(fs.BorderBrush());
-        if (t.styleLogs++ < 3) {
-            auto sc = fs.Background().try_as<muxm::SolidColorBrush>();
-            Log("toast: sidebar surface brush %ls%ls radius %.0f border %.1f brush %ls", fs.Background() ? winrt::get_class_name(fs.Background()).c_str() : L"(none)",
-                sc ? (std::wstring(L" #") + std::to_wstring(sc.Color().A) + L"," + std::to_wstring(sc.Color().R) + L"," + std::to_wstring(sc.Color().G) + L"," +
-                      std::to_wstring(sc.Color().B) + L" op " + std::to_wstring(sc.Opacity())).c_str() : L"",
-                fs.CornerRadius().TopLeft, fs.BorderThickness().Left, fs.BorderBrush() ? winrt::get_class_name(fs.BorderBrush()).c_str() : L"(none)");
-        }
-    }
-    if (!bg) {  // not found: the workspace's color, mixed into a dark base
-        uint32_t argb = 0;
-        winrt::Windows::UI::Color p = Media_ProfileColor(&argb) ? winrt::Windows::UI::ColorHelper::FromArgb(0xff, (argb >> 16) & 0xff, (argb >> 8) & 0xff, argb & 0xff)
-                                                                : winrt::Windows::UI::ColorHelper::FromArgb(0xff, 0x65, 0x61, 0xa4);
-        auto mix = [](uint8_t base, uint8_t v) { return (uint8_t)(base * 0.75 + v * 0.25); };
-        bg = muxm::SolidColorBrush(winrt::Windows::UI::ColorHelper::FromArgb(0xff, mix(0x20, p.R), mix(0x20, p.G), mix(0x28, p.B)));
-        t.box.CornerRadius({14, 14, 14, 14});
+    double hs = 32;
+    mux::CornerRadius hr{6, 6, 6, 6};
+    if (auto rect = FindByName(dl, L"BackgroundRect").try_as<muxc::Border>(); rect && rect.ActualWidth() >= 8) hs = rect.ActualWidth(), hr = rect.CornerRadius();
+    t.box.Width(hs + 2 * kToastPad), t.box.Height(hs + 2 * kToastPad);
+    t.hover.Width(hs), t.hover.Height(hs);
+    t.hover.CornerRadius(hr);
+    t.hover.Background(SidebarHoverBrush());
+    t.ring.Width(hs + 6), t.ring.Height(hs + 6);
+    auto host = t.popup.Child().try_as<mux::FrameworkElement>();
+    if (host) host.Width(t.box.Width() + 2 * kToastGap), host.Height(ToastHostH());
+
+    uint32_t argb = 0;
+    auto p = Media_ProfileColor(winrt::get_abi(root), &argb) ? winrt::Windows::UI::ColorHelper::FromArgb(0xff, (argb >> 16) & 0xff, (argb >> 8) & 0xff, argb & 0xff)
+                                                            : winrt::Windows::UI::ColorHelper::FromArgb(0xff, 0x65, 0x61, 0xa4);
+    auto mix = [](uint8_t base, uint8_t v) { return (uint8_t)(base * 0.75 + v * 0.25); };
+    auto tint = winrt::Windows::UI::ColorHelper::FromArgb(0xff, mix(0x20, p.R), mix(0x20, p.G), mix(0x28, p.B));
+    muxm::AcrylicBrush ab;
+    ab.TintColor(tint);
+    ab.TintOpacity(0.88);
+    ab.FallbackColor(tint);
+    t.box.Background(ab);
+    t.box.CornerRadius(t_look.valid ? t_look.radius : mux::CornerRadius{10, 10, 10, 10});
+    if (t_look.border.Left > 0) {
+        t.box.BorderThickness(t_look.border);
+        t.box.BorderBrush(muxm::SolidColorBrush(t_look.borderColor));
+    } else {
         t.box.BorderThickness({1, 1, 1, 1});
-        t.box.BorderBrush(muxm::SolidColorBrush(winrt::Windows::UI::ColorHelper::FromArgb(0x24, 0xff, 0xff, 0xff)));
+        t.box.BorderBrush(muxm::SolidColorBrush(winrt::Windows::UI::ColorHelper::FromArgb(0x30, 0xff, 0xff, 0xff)));
     }
-    t.box.Background(bg);
-    t.hover.CornerRadius(t.box.CornerRadius());
+    if (t.styleLogs++ < 3)
+        Log("toast: look: profile #%02x%02x%02x radius %.1f (%s), outline %.1f (%s), highlight %.0f", p.R, p.G, p.B, t.box.CornerRadius().TopLeft,
+            t_look.valid ? "from the sidebar" : "guessed", t.box.BorderThickness().Left, t_look.border.Left > 0 ? "from the sidebar" : "guessed", hs);
 }
 
-static void OpenToastFlyout(const mux::FrameworkElement& el) {
+static const wchar_t* FocusName(const mux::XamlRoot& root) {
+    static thread_local std::wstring last;
+    try {
+        auto f = mux::Input::FocusManager::GetFocusedElement(root);
+        auto fe = f.try_as<mux::FrameworkElement>();
+        last = f ? std::wstring(winrt::get_class_name(f)) + L" '" + (fe ? std::wstring(fe.Name()) : L"") + L"'" : L"(none)";
+    } catch (...) {
+        last = L"(?)";
+    }
+    return last.c_str();
+}
+
+// Opens the history pop-up at `anchor` and starts its clock (closed after a few seconds unless the pointer has been on it).
+static void OpenDownloadsFlyout(const mux::FrameworkElement& dl, const mux::FrameworkElement& anchor, const mux::XamlRoot& root, bool fromBox) {
     auto& t = t_toast;
-    auto f = DownloadsFlyout(el);
-    if (!f) return Log("toast: no history flyout to open");
-    f.ShowAt(t.box);
+    auto f = DownloadsFlyout(dl);
+    if (!f) return Log("downloads: no history flyout to open");
+    if (t.flyoutOpen) return;
+    Log("downloads: focus before opening the pop-up: %ls", FocusName(root));
+    if (fromBox && t.sink) t.sink.Focus(mux::FocusState::Programmatic);
+    f.ShowAt(anchor);
+    t.autoOpen = true, t.popHover = false;
+    t.autoAt = GetTickCount64() + (ULONGLONG)kPopupStay;
 }
 
 static void BuildToast(const mux::XamlRoot& root, const mux::FrameworkElement& dl) {
@@ -6048,23 +6113,21 @@ static void BuildToast(const mux::XamlRoot& root, const mux::FrameworkElement& d
     t.popup.XamlRoot(root);
     t.popup.ShouldConstrainToRootBounds(true);
     muxc::Grid host;
-    host.Width(kToastHostW);
-    host.Height(kToastW + 2 * kToastGap);
     t.box = muxc::Border();
-    t.box.Width(kToastW), t.box.Height(kToastW);
     t.box.HorizontalAlignment(mux::HorizontalAlignment::Left);
     t.box.VerticalAlignment(mux::VerticalAlignment::Center);
     t.box.Margin({kToastGap, 0, 0, 0});
+    t.box.Width(52), t.box.Height(52);
     t.tr = muxm::TranslateTransform();
-    t.tr.X(kToastOff);
+    t.tr.X(ToastOff());
     t.box.RenderTransform(t.tr);
     muxc::Grid inner;
     t.hover = muxc::Border();
-    t.hover.Background(muxm::SolidColorBrush(winrt::Windows::UI::ColorHelper::FromArgb(0x1a, 0xff, 0xff, 0xff)));
     t.hover.Opacity(0);
     t.hover.IsHitTestVisible(false);
+    t.hover.HorizontalAlignment(mux::HorizontalAlignment::Center);
+    t.hover.VerticalAlignment(mux::VerticalAlignment::Center);
     t.ring = muxc::ProgressRing();
-    t.ring.Width(38), t.ring.Height(38);
     t.ring.IsIndeterminate(false);
     t.ring.Minimum(0), t.ring.Maximum(1), t.ring.Value(0);
     t.ring.IsActive(true);
@@ -6085,6 +6148,11 @@ static void BuildToast(const mux::XamlRoot& root, const mux::FrameworkElement& d
     inner.Children().Append(t.ring);
     inner.Children().Append(icon);
     t.box.Child(inner);
+    t.sink = muxc::Button();
+    t.sink.Width(1), t.sink.Height(1);
+    t.sink.Opacity(0);
+    t.sink.IsTabStop(true);
+    t.sink.HorizontalAlignment(mux::HorizontalAlignment::Left);
     t.box.PointerEntered([](auto&&, auto&&) {
         t_toast.overBox = true;
         t_toast.hover.Opacity(1);
@@ -6093,12 +6161,15 @@ static void BuildToast(const mux::XamlRoot& root, const mux::FrameworkElement& d
         t_toast.overBox = false;
         t_toast.hover.Opacity(0);
     });
-    t.box.Tapped([weak = winrt::make_weak(dl)](auto&&, auto&&) {
+    t.box.Tapped([weak = winrt::make_weak(dl), rootWeak = winrt::make_weak(root)](auto&&, auto&&) {
         try {
-            if (auto el = weak.get()) OpenToastFlyout(el);
+            auto el = weak.get();
+            auto root = rootWeak.get();
+            if (el && root) OpenDownloadsFlyout(el, t_toast.box, root, true);
         } catch (...) {
         }
     });
+    host.Children().Append(t.sink);
     host.Children().Append(t.box);
     t.popup.Child(host);
 }
@@ -6113,6 +6184,25 @@ static void ToastAway() {
     t.overBox = false;
 }
 
+// The pop-up opened after a download: gone after a few seconds, unless the pointer has been on it.
+static void UpdateDownloadsAutoClose(const mux::FrameworkElement& el, const mux::XamlRoot& root) {
+    auto& t = t_toast;
+    if (!t.flyoutOpen || !t.autoOpen) return;
+    static thread_local std::set<void*> hooked;
+    for (auto const& p : muxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(root)) {
+        if (p == t.popup) continue;
+        auto ch = p.Child().try_as<mux::FrameworkElement>();
+        if (!ch || !(ch.try_as<muxc::FlyoutPresenter>() || p.IsLightDismissEnabled())) continue;
+        if (hooked.insert(winrt::get_abi(ch)).second)
+            ch.AddHandler(mux::UIElement::PointerEnteredEvent(),
+                          winrt::box_value(mux::Input::PointerEventHandler([](wf::IInspectable const&, auto&&) { t_toast.popHover = true; })), true);
+    }
+    if (!t.popHover && GetTickCount64() >= t.autoAt) {
+        if (auto f = DownloadsFlyout(el)) f.Hide();
+        Log("downloads: the pop-up closed by itself");
+    }
+}
+
 static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::XamlRoot& root) {
     auto& t = t_toast;
     auto ring = FindByName(el, L"DownloadProgress").try_as<muxc::ProgressRing>();
@@ -6125,38 +6215,47 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
     }
     ULONGLONG now = GetTickCount64();
     auto content = root.Content().try_as<mux::FrameworkElement>();
-    if (!closed || !content) {  // the sidebar is showing: its own button does the job
-        if (t.phase) ToastAway();
-        t.wasActive = active;
-        return;
-    }
     // Know when Dia's pop-up is open (it's closed by a click outside it).
     static thread_local std::set<void*> hooked;
     try {
         if (auto f = DownloadsFlyout(el); f && hooked.insert(winrt::get_abi(f)).second) {
             f.Opened([](auto&&, auto&&) { t_toast.flyoutOpen = true; });
-            f.Closed([](auto&&, auto&&) { t_toast.flyoutOpen = false; });
+            f.Closed([root = winrt::make_weak(root)](auto&&, auto&&) {
+                t_toast.flyoutOpen = false;
+                t_toast.autoOpen = false;
+                if (auto r = root.get()) Log("downloads: pop-up closed; focus is on %ls", FocusName(r));
+            });
         }
     } catch (...) {
     }
     bool started = active && !t.wasActive, finished = !active && t.wasActive;
     t.wasActive = active;
     try {
+        UpdateDownloadsAutoClose(el, root);
+        if (!content) return;
+        if (!closed) {  // the sidebar is showing: its own button shows the progress; the pop-up opens from it
+            if (t.phase) ToastAway();
+            if (finished && !t.flyoutOpen) {
+                Log("downloads: a download finished (the sidebar is showing): opening the pop-up");
+                OpenDownloadsFlyout(el, el, root, false);
+            }
+            return;
+        }
         if (started || finished) {
             Log(started ? "toast: a download started" : "toast: the download finished");
             if (!t.popup) BuildToast(root, el);
-            StyleToast(root);
+            StyleToast(root, el);
             t.popup.HorizontalOffset(0);
-            t.popup.VerticalOffset(content.ActualHeight() - (kToastW + 2 * kToastGap) - 4);
+            t.popup.VerticalOffset(content.ActualHeight() - ToastHostH() - 4);
             if (t.phase == 0) {
                 t.popup.IsOpen(true);
                 t.phase = 1;
-                ToastSlide(kToastOff, 0, 320, false);
+                ToastSlide(ToastOff(), 0, 320, false);
                 t.arrivedAt = now + 340;
             } else if (t.phase == 3) {  // on its way out: turn round from where it is
                 t.phase = 1;
                 double x = ToastX();
-                ToastSlide(x, 0, (int)(320 * (std::min)(1.0, (0 - x) / -kToastOff) + 60), false);
+                ToastSlide(x, 0, (int)(320 * (std::min)(1.0, (0 - x) / -ToastOff()) + 60), false);
                 t.arrivedAt = now + 380;
             }
             t.minUntil = now + 1500;
@@ -6171,12 +6270,12 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
         }
         if (t.pendingOpen && now >= t.arrivedAt) {
             t.pendingOpen = false;
-            OpenToastFlyout(el);
+            OpenDownloadsFlyout(el, t.box, root, true);
             Log("toast: history pop-up opened");
         }
         if (now >= t.minUntil && now >= t.arrivedAt && !t.overBox && !t.flyoutOpen && !t.pendingOpen) {
             t.phase = 3;
-            ToastSlide(ToastX(), kToastOff, 280, true);
+            ToastSlide(ToastX(), ToastOff(), 280, true);
         }
     } catch (winrt::hresult_error const& e) {
         Log("toast: failed (%08x)", (unsigned)e.code().value);

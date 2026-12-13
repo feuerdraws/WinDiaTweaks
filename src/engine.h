@@ -98,7 +98,7 @@ void History_Tick();
 // ---- provided by media.cpp (Media Controls: a card for tabs playing in the background)
 // Runs every timer tick on each UI thread.
 void Media_Tick();
-bool Media_ProfileColor(uint32_t* argb);  // (the workspace color, once found)
+bool Media_ProfileColor(void* xamlRootAbi, uint32_t* argb);  // (this window's profile color, once found; the window by its XamlRoot)
 
 // ---- provided by peek.cpp (the Peek tweak: hold on a link to preview it)
 // Runs every timer tick on each UI thread.
