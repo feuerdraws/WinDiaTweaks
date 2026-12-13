@@ -5863,7 +5863,7 @@ static void CutCaptionHoleForDownloads(const mux::FrameworkElement& el, const mu
 static void ProbeSidebarStates() {
     if (!Engine_TweakOn(L"downloadsInSidebar")) return;
     static thread_local std::map<void*, int> last;
-    static thread_local int budget = 60;
+    static thread_local int budget = 200;
     try {
         for (auto h : FindNodes(L"SidebarBorder")) {
             auto sb = Obj<mux::FrameworkElement>(h);
@@ -5872,9 +5872,11 @@ static void ProbeSidebarStates() {
             int state = (!ShownOnScreen(sb) || sb.ActualWidth() < 1) ? 0 : SidebarDocked(root) ? 2 : 1;  // closed, floating, docked
             if (last.count(winrt::get_abi(sb)) && last[winrt::get_abi(sb)] == state) continue;
             last[winrt::get_abi(sb)] = state;
-            if (budget <= 0) return;
             const char* names[] = {"closed", "floating", "docked"};
             Log("sidebar state: %s", names[state]);
+            static thread_local bool detailed[3] = {false, false, false};
+            if (detailed[state]) continue;
+            detailed[state] = true;
             auto chain = [&](const char* label, mux::DependencyObject d) {
                 for (int i = 0; d && i < 9; i++, d = muxm::VisualTreeHelper::GetParent(d)) {
                     auto fe = d.try_as<mux::FrameworkElement>();
@@ -5920,9 +5922,9 @@ static void ProbeSidebarStates() {
     }
 }
 
-// A download starts while the sidebar is closed: show it for a moment (as Arc and Zen do), by sending the window
-// the mouse moves that open it when the pointer rests at the left edge. (An experiment: whether Dia reacts to
-// those moves is logged.) It's let go again with a move over the page, unless the pointer really is on it.
+// A download starts while the sidebar is closed: show it for a moment (as Arc and Zen do). Dia doesn't react to
+// mouse moves sent to its window, so this tries opening the history pop-up, which Dia seems to float the sidebar
+// for. (An experiment: what happens is logged.) Closed again after a moment, unless the pointer is on it.
 struct DownloadReveal {
     bool wasActive = false;
     ULONGLONG hideAt = 0, checkAt = 0;
@@ -5930,29 +5932,6 @@ struct DownloadReveal {
     std::wstring lastRing;
 };
 static thread_local DownloadReveal t_reveal;
-
-static void SendMoveTo(HWND top, int xDip, double yFrac, double scale, bool log) {
-    RECT cr;
-    GetClientRect(top, &cr);
-    struct Ctx { std::vector<HWND> w; } ctx;
-    ctx.w.push_back(top);
-    EnumChildWindows(top, [](HWND h, LPARAM l) -> BOOL {
-        wchar_t cls[96]{};
-        GetClassNameW(h, cls, ARRAYSIZE(cls));
-        if (!wcscmp(cls, L"Microsoft.UI.Content.DesktopChildSiteBridge") || !wcscmp(cls, L"InputSiteWindowClass")) ((Ctx*)l)->w.push_back(h);
-        return TRUE;
-    }, (LPARAM)&ctx);
-    POINT scr{0, 0};
-    ClientToScreen(top, &scr);
-    int x = (int)(xDip * scale);
-    int y = (int)((cr.bottom - cr.top) * yFrac);
-    for (HWND w : ctx.w) {
-        POINT p{scr.x + x, scr.y + y};
-        ScreenToClient(w, &p);
-        PostMessageW(w, WM_MOUSEMOVE, 0, MAKELPARAM(p.x, p.y));
-        if (log) Log("reveal: mouse move to %p at %ld,%ld", (void*)w, p.x, p.y);
-    }
-}
 
 static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::XamlRoot& root) {
     auto ring = FindByName(el, L"DownloadProgress").try_as<muxc::ProgressRing>();
@@ -5973,15 +5952,21 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
     }
     if (active && !t_reveal.wasActive && closed && top && !t_reveal.shown) {
         Log("reveal: a download started with the sidebar closed");
-        SendMoveTo(top, 1, 0.5, root.RasterizationScale(), true);
+        try {
+            if (auto f = DownloadsFlyout(el)) f.ShowAt(el);
+            else Log("reveal: no history flyout to open");
+        } catch (winrt::hresult_error const& e) {
+            Log("reveal: opening the history pop-up failed (%08x)", (unsigned)e.code().value);
+        }
         t_reveal.shown = true;
         t_reveal.checkAt = t + 500;
         t_reveal.hideAt = t + 2200;
     }
+    if (!active && t_reveal.wasActive) Log("reveal: a download finished (the sidebar is %s)", closed ? "closed" : SidebarInPopup(root) ? "floating" : "docked");
     t_reveal.wasActive = active;
     if (t_reveal.shown && t_reveal.checkAt && t >= t_reveal.checkAt) {
         t_reveal.checkAt = 0;
-        Log("reveal: after the mouse moves the sidebar is %s", SidebarInPopup(root) ? "floating (it worked)" : "still closed (it didn't)");
+        Log("reveal: after opening the pop-up the sidebar is %s", SidebarInPopup(root) ? "floating (it worked)" : "still closed (it didn't)");
     }
     if (t_reveal.shown && t >= t_reveal.hideAt) {
         t_reveal.shown = false;
@@ -5995,7 +5980,13 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
                 onIt = !wcscmp(cls, L"Microsoft.UI.Content.PopupWindowSiteBridge");
             }
         }
-        if (!onIt && top) SendMoveTo(top, 700, 0.5, root.RasterizationScale(), false), Log("reveal: let go");
+        if (!onIt) {
+            try {
+                if (auto f = DownloadsFlyout(el)) f.Hide();
+            } catch (...) {
+            }
+            Log("reveal: let go");
+        }
     }
 }
 
