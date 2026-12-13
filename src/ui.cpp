@@ -5857,6 +5857,68 @@ static void CutCaptionHoleForDownloads(const mux::FrameworkElement& el, const mu
     if (ctx.cut && logged++ < 8) Log("downloads: cut %d hole(s) out of Dia's sidebar drag window (the button and %d pop-up(s))", (int)holes.size(), (int)holes.size() - 1);
 }
 
+// (Temporary) What Dia's sidebar looks like in each of its states (closed, floating out on hover, docked),
+// logged when the state changes: how the floating one is opened and what the left-edge hover zone is.
+static void ProbeSidebarStates() {
+    if (!Engine_TweakOn(L"downloadsInSidebar")) return;
+    static thread_local std::map<void*, int> last;
+    static thread_local int budget = 60;
+    try {
+        for (auto h : FindNodes(L"SidebarBorder")) {
+            auto sb = Obj<mux::FrameworkElement>(h);
+            if (!sb || !sb.XamlRoot()) continue;
+            auto root = sb.XamlRoot();
+            int state = (!ShownOnScreen(sb) || sb.ActualWidth() < 1) ? 0 : SidebarDocked(root) ? 2 : 1;  // closed, floating, docked
+            if (last.count(winrt::get_abi(sb)) && last[winrt::get_abi(sb)] == state) continue;
+            last[winrt::get_abi(sb)] = state;
+            if (budget <= 0) return;
+            const char* names[] = {"closed", "floating", "docked"};
+            Log("sidebar state: %s", names[state]);
+            auto chain = [&](const char* label, mux::DependencyObject d) {
+                for (int i = 0; d && i < 9; i++, d = muxm::VisualTreeHelper::GetParent(d)) {
+                    auto fe = d.try_as<mux::FrameworkElement>();
+                    Log("sidebar state:   %s %d: %ls '%ls' vis=%d %.0fx%.0f hit=%d", label, i, winrt::get_class_name(d).c_str(), fe ? fe.Name().c_str() : L"",
+                        fe ? (int)fe.Visibility() : -1, fe ? fe.ActualWidth() : 0.0, fe ? fe.ActualHeight() : 0.0,
+                        fe ? (int)fe.IsHitTestVisible() : -1);
+                    budget--;
+                }
+            };
+            for (auto fh : FindNodes(L"SidebarFloatingSurface"))
+                if (auto fs = Obj<mux::DependencyObject>(fh)) chain("floating surface", fs);
+            chain("sidebar", sb);
+            if (state == 1)
+                for (auto const& p : muxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(root)) {
+                    auto ch = p.Child();
+                    if (!ch || !FindVisual(ch, [](const mux::DependencyObject& d) {
+                            auto fe = d.try_as<mux::FrameworkElement>();
+                            return fe && fe.Name() == L"SidebarBorder";
+                        }))
+                        continue;
+                    Log("sidebar state:   popup open=%d lightdismiss=%d constrain=%d at %.0f,%.0f child %ls", (int)p.IsOpen(), (int)p.IsLightDismissEnabled(),
+                        (int)p.ShouldConstrainToRootBounds(), p.HorizontalOffset(), p.VerticalOffset(), winrt::get_class_name(ch).c_str());
+                    chain("popup", p);
+                }
+            if (state == 0) {
+                // What a pointer at the window's left edge lands on (the hover zone that opens the floating sidebar).
+                if (auto content = root.Content().try_as<mux::FrameworkElement>()) {
+                    double y = content.ActualHeight() / 2;
+                    for (double x : {1.0, 4.0, 10.0}) {
+                        int n = 0;
+                        for (auto e : muxm::VisualTreeHelper::FindElementsInHostCoordinates({(float)x, (float)y}, content, false)) {
+                            if (++n > 4) break;
+                            auto fe = e.try_as<mux::FrameworkElement>();
+                            Log("sidebar state:   edge at %.0f,%.0f hit %d: %ls '%ls' %.0fx%.0f", x, y, n, winrt::get_class_name(e).c_str(),
+                                fe ? fe.Name().c_str() : L"", fe ? fe.ActualWidth() : 0.0, fe ? fe.ActualHeight() : 0.0);
+                            budget--;
+                        }
+                    }
+                }
+            }
+        }
+    } catch (...) {
+    }
+}
+
 static void UpdateDownloadsInSidebar() {
     if (!Engine_TweakOn(L"downloadsInSidebar")) {
         ReturnDownloads();
@@ -10677,6 +10739,7 @@ bool Ui_Tick() {
         stage = "downloads";
         UpdateDownloadsPopup();
         UpdateDownloadsInSidebar();
+        ProbeSidebarStates();
         if (tick % 5 == 0) {
             stage = "settings";
             ScanForSettings();
