@@ -5525,6 +5525,58 @@ static void TuneDownloadsFlyout(const mux::FrameworkElement& el, const mux::Xaml
     }
 }
 
+static void DumpWindowsOver(const mux::XamlRoot& root, const char* why) {
+   static thread_local int stacks = 0;
+   POINT cp;
+   if (stacks < 10 && GetCursorPos(&cp)) {
+       stacks++;
+       struct Ctx { POINT p; int n; } ctx{cp, 0};
+       Log("downloads: windows over the cursor at %ld,%ld (%s):", cp.x, cp.y, why);
+       EnumWindows(
+           [](HWND w, LPARAM l) -> BOOL {
+               auto* c = (Ctx*)l;
+               RECT r;
+               if (!IsWindowVisible(w) || !GetWindowRect(w, &r) || !PtInRect(&r, c->p)) return TRUE;
+               DWORD pid = 0;
+               GetWindowThreadProcessId(w, &pid);
+               wchar_t cls[96]{}, title[64]{};
+               GetClassNameW(w, cls, ARRAYSIZE(cls));
+               GetWindowTextW(w, title, ARRAYSIZE(title));
+               LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+               Log("downloads:   %p '%ls' \"%ls\" (%ld,%ld %ldx%ld) pid %lu%ls%ls", (void*)w, cls, title, r.left, r.top, r.right - r.left,
+                   r.bottom - r.top, pid, (ex & WS_EX_TOPMOST) ? L" topmost" : L"", (ex & WS_EX_TRANSPARENT) ? L" transparent" : L"");
+               return ++c->n < 8;
+           },
+           (LPARAM)&ctx);
+       // And every child window inside Dia's window under the cursor, with what each answers to a hit test.
+       if (HWND topw = TopWindowFor(root)) {
+           struct CCtx { POINT p; int n; } cc{cp, 0};
+           EnumChildWindows(
+               topw,
+               [](HWND w, LPARAM l) -> BOOL {
+                   auto* c = (CCtx*)l;
+                   RECT r;
+                   if (!GetWindowRect(w, &r) || !PtInRect(&r, c->p)) return TRUE;
+                   wchar_t cls[96]{};
+                   GetClassNameW(w, cls, ARRAYSIZE(cls));
+                   LONG_PTR st = GetWindowLongPtrW(w, GWL_STYLE), ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+                   DWORD_PTR ht = 0;
+                   SendMessageTimeoutW(w, WM_NCHITTEST, 0, MAKELPARAM(c->p.x, c->p.y), SMTO_ABORTIFHUNG, 50, &ht);
+                   HRGN rg = CreateRectRgn(0, 0, 0, 0);
+                   int rt = GetWindowRgn(w, rg);
+                   BOOL inRgn = rt == ERROR ? -1 : PtInRegion(rg, c->p.x - r.left, c->p.y - r.top);
+                   DeleteObject(rg);
+                   Log("downloads:   child %p '%ls' (%ld,%ld %ldx%ld) %ls%ls%ls hit test %Id, window region %s", (void*)w, cls, r.left, r.top,
+                       r.right - r.left, r.bottom - r.top, (st & WS_VISIBLE) ? L"visible" : L"hidden", (st & WS_DISABLED) ? L" disabled" : L"",
+                       (ex & WS_EX_TRANSPARENT) ? L" transparent" : L"", (intptr_t)ht,
+                       inRgn < 0 ? "none" : (inRgn ? "contains the cursor" : "does NOT contain the cursor"));
+                   return ++c->n < 12;
+               },
+               (LPARAM)&cc);
+       }
+   }
+}
+
 static std::wstring WinClass(HWND w) {
     wchar_t c[96]{};
     if (w) GetClassNameW(w, c, ARRAYSIZE(c));
@@ -5598,6 +5650,7 @@ static void LogDownloadsState(const mux::FrameworkElement& el, const mux::XamlRo
                 std::wstring k = WinClass(under) + L" in " + WinClass(GetAncestor(under, GA_ROOT));
                 if (k != lastUnder) {
                     lastUnder = k, shown++;
+                    DumpWindowsOver(root, "mouse on the button");
                     RECT r{};
                     if (under) GetWindowRect(under, &r);
                     Log("downloads: mouse on the button at %ld,%ld: Windows has %p %ls (%ld,%ld %ldx%ld) (%s, window %s)", cp.x, cp.y, (void*)under,
@@ -5709,56 +5762,7 @@ static void ProbeDownloads(const mux::FrameworkElement& el, const muxc::Grid& fo
                            if (!top || count++ >= 12) return;
                            auto pt = e.GetCurrentPoint(top).Position();
                            Log("downloads: root saw the pointer leave the window at %.0f,%.0f (%s)", pt.X, pt.Y, SidebarDocked(root) ? "docked" : "floating");
-                           // Every window Windows stacks over the cursor, top first: who took the pointer?
-                           static thread_local int stacks = 0;
-                           POINT cp;
-                           if (stacks < 8 && GetCursorPos(&cp)) {
-                               stacks++;
-                               struct Ctx { POINT p; int n; } ctx{cp, 0};
-                               Log("downloads: windows over the cursor at %ld,%ld:", cp.x, cp.y);
-                               EnumWindows(
-                                   [](HWND w, LPARAM l) -> BOOL {
-                                       auto* c = (Ctx*)l;
-                                       RECT r;
-                                       if (!IsWindowVisible(w) || !GetWindowRect(w, &r) || !PtInRect(&r, c->p)) return TRUE;
-                                       DWORD pid = 0;
-                                       GetWindowThreadProcessId(w, &pid);
-                                       wchar_t cls[96]{}, title[64]{};
-                                       GetClassNameW(w, cls, ARRAYSIZE(cls));
-                                       GetWindowTextW(w, title, ARRAYSIZE(title));
-                                       LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
-                                       Log("downloads:   %p '%ls' \"%ls\" (%ld,%ld %ldx%ld) pid %lu%ls%ls", (void*)w, cls, title, r.left, r.top, r.right - r.left,
-                                           r.bottom - r.top, pid, (ex & WS_EX_TOPMOST) ? L" topmost" : L"", (ex & WS_EX_TRANSPARENT) ? L" transparent" : L"");
-                                       return ++c->n < 8;
-                                   },
-                                   (LPARAM)&ctx);
-                               // And every child window inside Dia's window under the cursor, with what each answers to a hit test.
-                               if (HWND topw = TopWindowFor(root)) {
-                                   struct CCtx { POINT p; int n; } cc{cp, 0};
-                                   EnumChildWindows(
-                                       topw,
-                                       [](HWND w, LPARAM l) -> BOOL {
-                                           auto* c = (CCtx*)l;
-                                           RECT r;
-                                           if (!GetWindowRect(w, &r) || !PtInRect(&r, c->p)) return TRUE;
-                                           wchar_t cls[96]{};
-                                           GetClassNameW(w, cls, ARRAYSIZE(cls));
-                                           LONG_PTR st = GetWindowLongPtrW(w, GWL_STYLE), ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
-                                           DWORD_PTR ht = 0;
-                                           SendMessageTimeoutW(w, WM_NCHITTEST, 0, MAKELPARAM(c->p.x, c->p.y), SMTO_ABORTIFHUNG, 50, &ht);
-                                           HRGN rg = CreateRectRgn(0, 0, 0, 0);
-                                           int rt = GetWindowRgn(w, rg);
-                                           BOOL inRgn = rt == ERROR ? -1 : PtInRegion(rg, c->p.x - r.left, c->p.y - r.top);
-                                           DeleteObject(rg);
-                                           Log("downloads:   child %p '%ls' (%ld,%ld %ldx%ld) %ls%ls%ls hit test %Id, window region %s", (void*)w, cls, r.left, r.top,
-                                               r.right - r.left, r.bottom - r.top, (st & WS_VISIBLE) ? L"visible" : L"hidden", (st & WS_DISABLED) ? L" disabled" : L"",
-                                               (ex & WS_EX_TRANSPARENT) ? L" transparent" : L"", (intptr_t)ht,
-                                               inRgn < 0 ? "none" : (inRgn ? "contains the cursor" : "does NOT contain the cursor"));
-                                           return ++c->n < 12;
-                                       },
-                                       (LPARAM)&cc);
-                               }
-                           }
+                           DumpWindowsOver(root, "pointer left the root");
                        })),
                        true);
     el.AddHandler(mux::UIElement::PointerEnteredEvent(),
