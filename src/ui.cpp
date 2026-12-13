@@ -5420,6 +5420,7 @@ struct DownloadsFooter {
 };
 static thread_local DownloadsFooter t_dlFoot;
 static bool SidebarDocked(const mux::XamlRoot& root);
+static bool SidebarInPopup(const mux::XamlRoot& root);
 static HWND TopWindowFor(const mux::XamlRoot& root);
 
 static muxc::Primitives::FlyoutBase DownloadsFlyout(const mux::FrameworkElement& el) {
@@ -5919,6 +5920,85 @@ static void ProbeSidebarStates() {
     }
 }
 
+// A download starts while the sidebar is closed: show it for a moment (as Arc and Zen do), by sending the window
+// the mouse moves that open it when the pointer rests at the left edge. (An experiment: whether Dia reacts to
+// those moves is logged.) It's let go again with a move over the page, unless the pointer really is on it.
+struct DownloadReveal {
+    bool wasActive = false;
+    ULONGLONG hideAt = 0, checkAt = 0;
+    bool shown = false;
+    std::wstring lastRing;
+};
+static thread_local DownloadReveal t_reveal;
+
+static void SendMoveTo(HWND top, int xDip, double yFrac, double scale, bool log) {
+    RECT cr;
+    GetClientRect(top, &cr);
+    struct Ctx { std::vector<HWND> w; } ctx;
+    ctx.w.push_back(top);
+    EnumChildWindows(top, [](HWND h, LPARAM l) -> BOOL {
+        wchar_t cls[96]{};
+        GetClassNameW(h, cls, ARRAYSIZE(cls));
+        if (!wcscmp(cls, L"Microsoft.UI.Content.DesktopChildSiteBridge") || !wcscmp(cls, L"InputSiteWindowClass")) ((Ctx*)l)->w.push_back(h);
+        return TRUE;
+    }, (LPARAM)&ctx);
+    POINT scr{0, 0};
+    ClientToScreen(top, &scr);
+    int x = (int)(xDip * scale);
+    int y = (int)((cr.bottom - cr.top) * yFrac);
+    for (HWND w : ctx.w) {
+        POINT p{scr.x + x, scr.y + y};
+        ScreenToClient(w, &p);
+        PostMessageW(w, WM_MOUSEMOVE, 0, MAKELPARAM(p.x, p.y));
+        if (log) Log("reveal: mouse move to %p at %ld,%ld", (void*)w, p.x, p.y);
+    }
+}
+
+static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::XamlRoot& root) {
+    auto ring = FindByName(el, L"DownloadProgress").try_as<muxc::ProgressRing>();
+    if (!ring) return;
+    bool active = ring.IsActive() && ring.Visibility() == mux::Visibility::Visible && ring.Opacity() > 0;
+    wchar_t d[160];
+    swprintf_s(d, L"active=%d vis=%d op=%.2f indeterminate=%d value=%.1f", (int)ring.IsActive(), (int)ring.Visibility(), ring.Opacity(),
+               (int)ring.IsIndeterminate(), ring.Value());
+    static thread_local int ringLogs = 0;
+    std::wstring now(d);
+    if (now != t_reveal.lastRing && ringLogs++ < 30) Log("reveal: download ring %ls", d), t_reveal.lastRing = now;
+    HWND top = TopWindowFor(root);
+    ULONGLONG t = GetTickCount64();
+    bool closed = false;
+    for (auto h : FindNodes(L"SidebarBorder")) {
+        auto sb = Obj<mux::FrameworkElement>(h);
+        if (sb && sb.XamlRoot() == root) closed = !ShownOnScreen(sb) || sb.ActualWidth() < 1;
+    }
+    if (active && !t_reveal.wasActive && closed && top && !t_reveal.shown) {
+        Log("reveal: a download started with the sidebar closed");
+        SendMoveTo(top, 1, 0.5, root.RasterizationScale(), true);
+        t_reveal.shown = true;
+        t_reveal.checkAt = t + 500;
+        t_reveal.hideAt = t + 2200;
+    }
+    t_reveal.wasActive = active;
+    if (t_reveal.shown && t_reveal.checkAt && t >= t_reveal.checkAt) {
+        t_reveal.checkAt = 0;
+        Log("reveal: after the mouse moves the sidebar is %s", SidebarInPopup(root) ? "floating (it worked)" : "still closed (it didn't)");
+    }
+    if (t_reveal.shown && t >= t_reveal.hideAt) {
+        t_reveal.shown = false;
+        POINT cp;
+        RECT r{};
+        bool onIt = false;
+        if (SidebarInPopup(root) && GetCursorPos(&cp)) {
+            if (HWND w = WindowFromPoint(cp)) {
+                wchar_t cls[96]{};
+                GetClassNameW(w, cls, ARRAYSIZE(cls));
+                onIt = !wcscmp(cls, L"Microsoft.UI.Content.PopupWindowSiteBridge");
+            }
+        }
+        if (!onIt && top) SendMoveTo(top, 700, 0.5, root.RasterizationScale(), false), Log("reveal: let go");
+    }
+}
+
 static void UpdateDownloadsInSidebar() {
     if (!Engine_TweakOn(L"downloadsInSidebar")) {
         ReturnDownloads();
@@ -5957,6 +6037,7 @@ static void UpdateDownloadsInSidebar() {
                 PlaceDownloads(have, footer, switcher);
                 TuneDownloadsFlyout(have, root);
                 CutCaptionHoleForDownloads(have, root);
+                UpdateDownloadReveal(have, root);
                 LogDownloadsState(have, root);
                 if (!t_dl.probed && have.ActualWidth() >= 1) t_dl.probed = true, ProbeDownloads(have, footer);
             }
