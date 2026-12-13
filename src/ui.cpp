@@ -5732,6 +5732,32 @@ static void ProbeDownloads(const mux::FrameworkElement& el, const muxc::Grid& fo
                                        return ++c->n < 8;
                                    },
                                    (LPARAM)&ctx);
+                               // And every child window inside Dia's window under the cursor, with what each answers to a hit test.
+                               if (HWND topw = TopWindowFor(root)) {
+                                   struct CCtx { POINT p; int n; } cc{cp, 0};
+                                   EnumChildWindows(
+                                       topw,
+                                       [](HWND w, LPARAM l) -> BOOL {
+                                           auto* c = (CCtx*)l;
+                                           RECT r;
+                                           if (!GetWindowRect(w, &r) || !PtInRect(&r, c->p)) return TRUE;
+                                           wchar_t cls[96]{};
+                                           GetClassNameW(w, cls, ARRAYSIZE(cls));
+                                           LONG_PTR st = GetWindowLongPtrW(w, GWL_STYLE), ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+                                           DWORD_PTR ht = 0;
+                                           SendMessageTimeoutW(w, WM_NCHITTEST, 0, MAKELPARAM(c->p.x, c->p.y), SMTO_ABORTIFHUNG, 50, &ht);
+                                           HRGN rg = CreateRectRgn(0, 0, 0, 0);
+                                           int rt = GetWindowRgn(w, rg);
+                                           BOOL inRgn = rt == ERROR ? -1 : PtInRegion(rg, c->p.x - r.left, c->p.y - r.top);
+                                           DeleteObject(rg);
+                                           Log("downloads:   child %p '%ls' (%ld,%ld %ldx%ld) %ls%ls%ls hit test %Id, window region %s", (void*)w, cls, r.left, r.top,
+                                               r.right - r.left, r.bottom - r.top, (st & WS_VISIBLE) ? L"visible" : L"hidden", (st & WS_DISABLED) ? L" disabled" : L"",
+                                               (ex & WS_EX_TRANSPARENT) ? L" transparent" : L"", (intptr_t)ht,
+                                               inRgn < 0 ? "none" : (inRgn ? "contains the cursor" : "does NOT contain the cursor"));
+                                           return ++c->n < 12;
+                                       },
+                                       (LPARAM)&cc);
+                               }
                            }
                        })),
                        true);
