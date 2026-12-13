@@ -5774,23 +5774,41 @@ static void ProbeDownloads(const mux::FrameworkElement& el, const muxc::Grid& fo
 
 // While the sidebar is docked, Dia lays a window over its column (BoostBrowser.NativeCaptionInputWindow) that
 // takes the pointer wherever the sidebar is empty (to drag the window), with holes cut for the controls Dia
-// knows about. The relocated Downloads button isn't one of them, so that window ate its hover and clicks. Cut
-// a hole for the button too (checked again every so often, as Dia sets its regions afresh when the layout moves).
+// knows about. The relocated Downloads button isn't one of them, and neither is a pop-up opening over the
+// sidebar (the history list), so that window ate their hover and clicks. Holes are cut for the button and for
+// every open pop-up, out of Dia's own region (kept, so it comes back when the pop-up closes; looked at again
+// every so often, as Dia sets its regions afresh when the layout moves).
+struct CaptionCut {
+    HRGN base = nullptr;     // Dia's region
+    HRGN applied = nullptr;  // what was set last
+};
+static thread_local std::map<HWND, CaptionCut> t_capCut;
+
 static void CutCaptionHoleForDownloads(const mux::FrameworkElement& el, const mux::XamlRoot& root) {
     static thread_local ULONGLONG next = 0;
     ULONGLONG now = GetTickCount64();
     if (now < next) return;
-    next = now + 150;
+    next = now + 100;
     if (!SidebarDocked(root) || el.ActualWidth() < 1) return;
     HWND top = TopWindowFor(root);
     if (!top) return;
     double sc = root.RasterizationScale();
-    auto at = el.TransformToVisual(nullptr).TransformPoint({0, 0});
     POINT o{0, 0};
     ClientToScreen(top, &o);
-    RECT hole{(LONG)(o.x + at.X * sc) - 2, (LONG)(o.y + at.Y * sc) - 2, (LONG)(o.x + (at.X + el.ActualWidth()) * sc) + 2,
-              (LONG)(o.y + (at.Y + el.ActualHeight()) * sc) + 2};
-    struct Ctx { RECT hole; int cut = 0; } ctx{hole};
+    auto screenRect = [&](const mux::FrameworkElement& fe, int pad) {
+        auto at = fe.TransformToVisual(nullptr).TransformPoint({0, 0});
+        return RECT{(LONG)(o.x + at.X * sc) - pad, (LONG)(o.y + at.Y * sc) - pad, (LONG)(o.x + (at.X + fe.ActualWidth()) * sc) + pad,
+                    (LONG)(o.y + (at.Y + fe.ActualHeight()) * sc) + pad};
+    };
+    std::vector<RECT> holes{screenRect(el, 2)};
+    try {
+        for (auto const& p : muxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(root)) {
+            auto ch = p.Child().try_as<mux::FrameworkElement>();
+            if (ch && ch.ActualWidth() >= 1 && ch.ActualHeight() >= 1) holes.push_back(screenRect(ch, 1));
+        }
+    } catch (...) {
+    }
+    struct Ctx { std::vector<RECT>* holes; int cut = 0; } ctx{&holes};
     EnumChildWindows(
         top,
         [](HWND w, LPARAM l) -> BOOL {
@@ -5798,27 +5816,45 @@ static void CutCaptionHoleForDownloads(const mux::FrameworkElement& el, const mu
             wchar_t cls[96]{};
             GetClassNameW(w, cls, ARRAYSIZE(cls));
             if (wcscmp(cls, L"BoostBrowser.NativeCaptionInputWindow")) return TRUE;
-            RECT wr, x;
-            if (!GetWindowRect(w, &wr) || !IntersectRect(&x, &wr, &c->hole)) return TRUE;
-            HRGN rg = CreateRectRgn(0, 0, 0, 0);
-            if (GetWindowRgn(w, rg) == ERROR) {
-                DeleteObject(rg);
+            RECT wr;
+            if (!GetWindowRect(w, &wr)) return TRUE;
+            auto& st = t_capCut[w];
+            HRGN cur = CreateRectRgn(0, 0, 0, 0);
+            if (GetWindowRgn(w, cur) == ERROR) {
+                DeleteObject(cur);
                 return TRUE;
             }
-            HRGN hr = CreateRectRgn(c->hole.left - wr.left, c->hole.top - wr.top, c->hole.right - wr.left, c->hole.bottom - wr.top);
-            RECT local{c->hole.left - wr.left, c->hole.top - wr.top, c->hole.right - wr.left, c->hole.bottom - wr.top};
-            bool covered = RectInRegion(rg, &local) != 0;
-            if (covered) {  // (some of the button is still under the window's region)
-                CombineRgn(rg, rg, hr, RGN_DIFF);
-                if (SetWindowRgn(w, rg, TRUE)) rg = nullptr, c->cut++;  // (the window owns it now)
+            // Dia's region: the one that's there, unless it's the one we set (then the one we kept).
+            bool ours = st.applied && st.base && EqualRgn(cur, st.applied);
+            HRGN base = ours ? st.base : CreateRectRgn(0, 0, 0, 0);
+            if (!ours) {
+                CombineRgn(base, cur, nullptr, RGN_COPY);
+                if (st.base) DeleteObject(st.base);
+                st.base = base;
             }
-            DeleteObject(hr);
-            if (rg) DeleteObject(rg);
+            HRGN want = CreateRectRgn(0, 0, 0, 0);
+            CombineRgn(want, base, nullptr, RGN_COPY);
+            for (auto& h : *c->holes) {
+                HRGN hr = CreateRectRgn(h.left - wr.left, h.top - wr.top, h.right - wr.left, h.bottom - wr.top);
+                CombineRgn(want, want, hr, RGN_DIFF);
+                DeleteObject(hr);
+            }
+            if (!EqualRgn(want, cur)) {
+                HRGN give = CreateRectRgn(0, 0, 0, 0);
+                CombineRgn(give, want, nullptr, RGN_COPY);
+                if (SetWindowRgn(w, give, TRUE)) {  // (the window owns `give` now)
+                    if (st.applied) DeleteObject(st.applied);
+                    st.applied = want, want = nullptr, c->cut++;
+                } else
+                    DeleteObject(give);
+            }
+            if (want) DeleteObject(want);
+            DeleteObject(cur);
             return TRUE;
         },
         (LPARAM)&ctx);
     static thread_local int logged = 0;
-    if (ctx.cut && logged++ < 6) Log("downloads: cut a hole for the button out of Dia's sidebar drag window (%d)", ctx.cut);
+    if (ctx.cut && logged++ < 8) Log("downloads: cut %d hole(s) out of Dia's sidebar drag window (the button and %d pop-up(s))", (int)holes.size(), (int)holes.size() - 1);
 }
 
 static void UpdateDownloadsInSidebar() {
