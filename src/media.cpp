@@ -2341,3 +2341,13 @@ std::string Media_DebugColors() {
     }
     return out;
 }
+
+// The workspace's color (as 0xAARRGGBB), as the media card found it in Dia's sidebar tint, if it has yet.
+bool Media_ProfileColor(uint32_t* argb) {
+    for (auto& [k, h] : t_hosts)
+        if (h && h->profile.A) {
+            *argb = ((uint32_t)h->profile.A << 24) | ((uint32_t)h->profile.R << 16) | ((uint32_t)h->profile.G << 8) | h->profile.B;
+            return true;
+        }
+    return false;
+}
