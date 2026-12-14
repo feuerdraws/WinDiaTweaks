@@ -5995,6 +5995,8 @@ struct DownloadToast {
     int animMs = 0;
     bool animLeaving = false;
     bool overBox = false, flyoutOpen = false, pendingOpen = false, wasActive = false;
+    ULONGLONG oursAt = 0, userAt = 0;  // (when we opened the pop-up; when the user last pressed or typed on the button)
+    bool diaOpened = false;            // (Dia opened the pop-up by itself: a download ended, even a tiny one)
     int evStart = 0, evFinish = 0;  // (changes of the ring seen between two ticks)
     bool autoOpen = false, popHover = false;  // (the pop-up was opened by us after a download; the pointer has been on it)
     int styleLogs = 0;
@@ -6140,6 +6142,7 @@ static void OpenDownloadsFlyout(const mux::FrameworkElement& dl, const mux::Fram
     auto f = DownloadsFlyout(dl);
     if (!f) return Log("downloads: no history flyout to open");
     if (t.flyoutOpen) return;
+    t.oursAt = GetTickCount64();
     Log("downloads: focus before opening the pop-up: %ls", FocusName(root));
     if (fromBox && t.sink) t.sink.Focus(mux::FocusState::Programmatic);
     f.ShowAt(anchor);
@@ -6259,10 +6262,24 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
     static thread_local std::set<void*> hooked;
     try {
         if (auto f = DownloadsFlyout(el); f && hooked.insert(winrt::get_abi(f)).second) {
-            f.Opened([](auto&&, auto&&) { t_toast.flyoutOpen = true; });
+            f.Opened([](auto&&, auto&&) {
+                auto& t = t_toast;
+                ULONGLONG now = GetTickCount64();
+                t.flyoutOpen = true;
+                if (now < t.oursAt + 1000 || now < t.userAt + 1500) return;
+                // Not us and not the user: Dia shows it when a download ends (the ring doesn't show for tiny files).
+                t.diaOpened = true, t.autoOpen = true, t.popHover = false;
+                t.autoAt = now + (ULONGLONG)kPopupStay;
+                Log("downloads: Dia opened the history pop-up by itself");
+            });
+            auto userHook = [](auto&&, auto&&) { t_toast.userAt = GetTickCount64(); };
+            el.AddHandler(mux::UIElement::PointerPressedEvent(), winrt::box_value(mux::Input::PointerEventHandler(userHook)), true);
+            el.AddHandler(mux::UIElement::KeyDownEvent(), winrt::box_value(mux::Input::KeyEventHandler(userHook)), true);
             f.Closed([root = winrt::make_weak(root)](auto&&, auto&&) {
                 t_toast.flyoutOpen = false;
                 t_toast.autoOpen = false;
+                // (Dia's sidebar flashes right after its pop-up closes: the box outlasts that)
+                t_toast.minUntil = (std::max)(t_toast.minUntil, GetTickCount64() + 2500);
                 if (auto r = root.get()) {
                     POINT pt{};
                     GetCursorPos(&pt);
@@ -6287,6 +6304,9 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
     bool started = (active && !t.wasActive) || t.evStart > 0, finished = (!active && t.wasActive) || t.evFinish > 0;
     if (started && finished && active) finished = false;  // (a new one began again)
     t.evStart = t.evFinish = 0;
+    bool diaOpen = t.diaOpened;
+    t.diaOpened = false;
+    if (diaOpen && closed) started = false, finished = true;
     t.wasActive = active;
     try {
         UpdateDownloadsAutoClose(el, root);
