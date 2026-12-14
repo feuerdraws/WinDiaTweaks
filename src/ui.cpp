@@ -5995,11 +5995,12 @@ struct DownloadToast {
     int animMs = 0;
     bool animLeaving = false;
     bool overBox = false, flyoutOpen = false, pendingOpen = false, wasActive = false;
+    int evStart = 0, evFinish = 0;  // (changes of the ring seen between two ticks)
     bool autoOpen = false, popHover = false;  // (the pop-up was opened by us after a download; the pointer has been on it)
     int styleLogs = 0;
 };
 static thread_local DownloadToast t_toast;
-static const double kToastGap = 10, kToastPad = 10, kPopupStay = 4000;
+static const double kToastGap = 10, kToastPad = 8, kToastHiExtra = 8, kPopupStay = 4000;
 
 static double ToastHostH() { return t_toast.box.Height() + 2 * kToastGap; }
 static double ToastOff() { return -(t_toast.box.Width() + 2 * kToastGap); }
@@ -6046,21 +6047,60 @@ static void ToastSlide(double from, double to, int ms, bool leaving) {
 
 // The box: sized round the same highlight square as the sidebar's button has, equal margins on all four sides,
 // in the sidebar's look (the window's profile tint over acrylic, its corners and outline).
+// The profile's colour of this window: Dia tints its sidebar with a gradient (SidebarFloatingTint), one per window,
+// matched to the window by the top of the visual tree they share.
+static bool ProfileColorOf(const mux::FrameworkElement& el, uint32_t* argb) {
+    auto topOf = [](mux::DependencyObject d) {
+        for (int i = 0; d && i < 200; i++) {
+            auto p = muxm::VisualTreeHelper::GetParent(d);
+            if (!p) break;
+            d = p;
+        }
+        return d;
+    };
+    static thread_local std::map<void*, uint32_t> last;
+    auto top = topOf(el);
+    void* key = top ? winrt::get_abi(top) : nullptr;
+    for (auto h : FindNodes(L"SidebarFloatingTint")) {
+        auto b = Obj<muxc::Border>(h);
+        if (!b || topOf(b) != top) continue;
+        std::vector<winrt::Windows::UI::Color> cs;
+        auto bg = b.Background();
+        if (auto sc = bg ? bg.try_as<muxm::SolidColorBrush>() : nullptr) cs.push_back(sc.Color());
+        if (auto gb = bg ? bg.try_as<muxm::GradientBrush>() : nullptr)
+            for (auto const& st : gb.GradientStops()) cs.push_back(st.Color());
+        winrt::Windows::UI::Color best{};
+        int bestSat = -1;
+        for (auto c : cs) {
+            int sat = c.A < 0x40 ? -1 : (std::max)({c.R, c.G, c.B}) - (std::min)({c.R, c.G, c.B});
+            if (sat > bestSat) bestSat = sat, best = c;
+        }
+        if (bestSat < 0) continue;
+        last[key] = (0xffu << 24) | ((uint32_t)best.R << 16) | ((uint32_t)best.G << 8) | best.B;
+        break;
+    }
+    auto it = last.find(key);
+    if (it == last.end()) return false;
+    *argb = it->second;
+    return true;
+}
+
 static void StyleToast(const mux::XamlRoot& root, const mux::FrameworkElement& dl) {
     auto& t = t_toast;
     double hs = 32;
     mux::CornerRadius hr{6, 6, 6, 6};
     if (auto rect = FindByName(dl, L"BackgroundRect").try_as<muxc::Border>(); rect && rect.ActualWidth() >= 8) hs = rect.ActualWidth(), hr = rect.CornerRadius();
-    t.box.Width(hs + 2 * kToastPad), t.box.Height(hs + 2 * kToastPad);
-    t.hover.Width(hs), t.hover.Height(hs);
-    t.hover.CornerRadius(hr);
+    double hi = hs + kToastHiExtra;  // (the highlight reaches past the ring, as the sidebar button's does)
+    t.box.Width(hi + 2 * kToastPad), t.box.Height(hi + 2 * kToastPad);
+    t.hover.Width(hi), t.hover.Height(hi);
+    t.hover.CornerRadius({hr.TopLeft + 2, hr.TopRight + 2, hr.BottomRight + 2, hr.BottomLeft + 2});
     t.hover.Background(SidebarHoverBrush());
-    t.ring.Width(hs + 6), t.ring.Height(hs + 6);
+    t.ring.Width(hs), t.ring.Height(hs);
     auto host = t.popup.Child().try_as<mux::FrameworkElement>();
     if (host) host.Width(t.box.Width() + 2 * kToastGap), host.Height(ToastHostH());
 
     uint32_t argb = 0;
-    auto p = Media_ProfileColor(winrt::get_abi(root), &argb) ? winrt::Windows::UI::ColorHelper::FromArgb(0xff, (argb >> 16) & 0xff, (argb >> 8) & 0xff, argb & 0xff)
+    auto p = ProfileColorOf(dl, &argb) ? winrt::Windows::UI::ColorHelper::FromArgb(0xff, (argb >> 16) & 0xff, (argb >> 8) & 0xff, argb & 0xff)
                                                             : winrt::Windows::UI::ColorHelper::FromArgb(0xff, 0x65, 0x61, 0xa4);
     auto mix = [](uint8_t base, uint8_t v) { return (uint8_t)(base * 0.75 + v * 0.25); };
     auto tint = winrt::Windows::UI::ColorHelper::FromArgb(0xff, mix(0x20, p.R), mix(0x20, p.G), mix(0x28, p.B));
@@ -6223,12 +6263,30 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
             f.Closed([root = winrt::make_weak(root)](auto&&, auto&&) {
                 t_toast.flyoutOpen = false;
                 t_toast.autoOpen = false;
-                if (auto r = root.get()) Log("downloads: pop-up closed; focus is on %ls", FocusName(r));
+                if (auto r = root.get()) {
+                    POINT pt{};
+                    GetCursorPos(&pt);
+                    Log("downloads: pop-up closed; focus is on %ls; cursor at %ld,%ld", FocusName(r), pt.x, pt.y);
+                }
             });
         }
     } catch (...) {
     }
-    bool started = active && !t.wasActive, finished = !active && t.wasActive;
+    static thread_local std::set<void*> ringHooked;
+    if (ringHooked.insert(winrt::get_abi(ring)).second) {
+        auto cb = [](mux::DependencyObject const& d, mux::DependencyProperty const&) {
+            auto r = d.try_as<muxc::ProgressRing>();
+            if (!r) return;
+            bool on = r.IsActive() && r.Visibility() == mux::Visibility::Visible;
+            (on ? t_toast.evStart : t_toast.evFinish)++;
+            Log("toast: ring changed: %s", on ? "active" : "inactive");
+        };
+        ring.RegisterPropertyChangedCallback(muxc::ProgressRing::IsActiveProperty(), cb);
+        ring.RegisterPropertyChangedCallback(mux::UIElement::VisibilityProperty(), cb);
+    }
+    bool started = (active && !t.wasActive) || t.evStart > 0, finished = (!active && t.wasActive) || t.evFinish > 0;
+    if (started && finished && active) finished = false;  // (a new one began again)
+    t.evStart = t.evFinish = 0;
     t.wasActive = active;
     try {
         UpdateDownloadsAutoClose(el, root);
