@@ -5461,6 +5461,7 @@ static void ReturnDownloads() {
                 if (t_dl.flyoutPlacement >= 0) f.Placement((muxc::Primitives::FlyoutPlacementMode)t_dl.flyoutPlacement);
             }
         el.ClearValue(mux::FrameworkElement::RequestedThemeProperty());
+        el.Opacity(1);
         if (auto from = t_dl.from.get()) from.Children().InsertAt((std::min)(t_dl.index, from.Children().Size()), el);
         Log("downloads: button back in the toolbar");
     } catch (...) {
@@ -5493,6 +5494,7 @@ static void PlaceDownloads(const mux::FrameworkElement& el, const muxc::Grid& fo
     mux::Thickness m{gap - rx, 0, 0, bottom};
     auto cur = el.Margin();
     if (std::abs(cur.Left - m.Left) > 0.5 || std::abs(cur.Bottom - m.Bottom) > 0.5) el.Margin(m);
+    if (el.Opacity() < 1 && FindByName(el, L"BackgroundRect") && FindByName(el, L"BackgroundRect").ActualWidth() > 0) el.Opacity(1);
     // The footer: the gap above the square, the button, and the gap below. (The Media card sits on top of it.)
     double want = gap - ry + h + bottom;
     if (!t_dlFoot.on) {
@@ -6002,7 +6004,7 @@ struct DownloadToast {
     int styleLogs = 0;
 };
 static thread_local DownloadToast t_toast;
-static const double kToastGap = 10, kToastPad = 8, kToastHiExtra = 8, kPopupStay = 4000;
+static const double kToastGap = 10, kToastPad = 8, kToastHiExtra = 8, kPopupStay = 1500;
 
 static double ToastHostH() { return t_toast.box.Height() + 2 * kToastGap; }
 static double ToastOff() { return -(t_toast.box.Width() + 2 * kToastGap); }
@@ -6137,7 +6139,7 @@ static const wchar_t* FocusName(const mux::XamlRoot& root) {
 }
 
 // Opens the history pop-up at `anchor` and starts its clock (closed after a few seconds unless the pointer has been on it).
-static void OpenDownloadsFlyout(const mux::FrameworkElement& dl, const mux::FrameworkElement& anchor, const mux::XamlRoot& root, bool fromBox) {
+static void OpenDownloadsFlyout(const mux::FrameworkElement& dl, const mux::FrameworkElement& anchor, const mux::XamlRoot& root, bool fromBox, bool autoClose = true) {
     auto& t = t_toast;
     auto f = DownloadsFlyout(dl);
     if (!f) return Log("downloads: no history flyout to open");
@@ -6146,7 +6148,7 @@ static void OpenDownloadsFlyout(const mux::FrameworkElement& dl, const mux::Fram
     Log("downloads: focus before opening the pop-up: %ls", FocusName(root));
     if (fromBox && t.sink) t.sink.Focus(mux::FocusState::Programmatic);
     f.ShowAt(anchor);
-    t.autoOpen = true, t.popHover = false;
+    t.autoOpen = autoClose, t.popHover = false;
     t.autoAt = GetTickCount64() + (ULONGLONG)kPopupStay;
 }
 
@@ -6154,7 +6156,7 @@ static void BuildToast(const mux::XamlRoot& root, const mux::FrameworkElement& d
     auto& t = t_toast;
     t.popup = muxc::Primitives::Popup();
     t.popup.XamlRoot(root);
-    t.popup.ShouldConstrainToRootBounds(true);
+    t.popup.ShouldConstrainToRootBounds(false);  // (a window of its own, over Dia's floating sidebar)
     muxc::Grid host;
     t.box = muxc::Border();
     t.box.HorizontalAlignment(mux::HorizontalAlignment::Left);
@@ -6208,7 +6210,7 @@ static void BuildToast(const mux::XamlRoot& root, const mux::FrameworkElement& d
         try {
             auto el = weak.get();
             auto root = rootWeak.get();
-            if (el && root) OpenDownloadsFlyout(el, t_toast.box, root, true);
+            if (el && root) OpenDownloadsFlyout(el, t_toast.box, root, true, false);  // (opened by a click: stays until a click outside)
         } catch (...) {
         }
     });
@@ -6236,9 +6238,16 @@ static void UpdateDownloadsAutoClose(const mux::FrameworkElement& el, const mux:
         if (p == t.popup) continue;
         auto ch = p.Child().try_as<mux::FrameworkElement>();
         if (!ch || !(ch.try_as<muxc::FlyoutPresenter>() || p.IsLightDismissEnabled())) continue;
-        if (hooked.insert(winrt::get_abi(ch)).second)
+        if (hooked.insert(winrt::get_abi(ch)).second) {
             ch.AddHandler(mux::UIElement::PointerEnteredEvent(),
                           winrt::box_value(mux::Input::PointerEventHandler([](wf::IInspectable const&, auto&&) { t_toast.popHover = true; })), true);
+            // Leaving it starts the countdown again.
+            ch.AddHandler(mux::UIElement::PointerExitedEvent(),
+                          winrt::box_value(mux::Input::PointerEventHandler([](wf::IInspectable const&, auto&&) {
+                              t_toast.popHover = false;
+                              t_toast.autoAt = GetTickCount64() + (ULONGLONG)kPopupStay;
+                          })), true);
+        }
     }
     if (!t.popHover && GetTickCount64() >= t.autoAt) {
         if (auto f = DownloadsFlyout(el)) f.Hide();
@@ -6278,8 +6287,7 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
             f.Closed([root = winrt::make_weak(root)](auto&&, auto&&) {
                 t_toast.flyoutOpen = false;
                 t_toast.autoOpen = false;
-                // (Dia's sidebar flashes right after its pop-up closes: the box outlasts that)
-                t_toast.minUntil = (std::max)(t_toast.minUntil, GetTickCount64() + 2500);
+                t_toast.minUntil = (std::min)(t_toast.minUntil, GetTickCount64());  // (the box goes with the pop-up)
                 if (auto r = root.get()) {
                     POINT pt{};
                     GetCursorPos(&pt);
@@ -6304,6 +6312,23 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
     bool started = (active && !t.wasActive) || t.evStart > 0, finished = (!active && t.wasActive) || t.evFinish > 0;
     if (started && finished && active) finished = false;  // (a new one began again)
     t.evStart = t.evFinish = 0;
+    {   // (diagnostic) which pop-ups open, to learn what Dia does when a tiny download ends
+        static thread_local std::set<void*> seen;
+        static thread_local int logs = 0;
+        std::set<void*> now_;
+        for (auto const& p : muxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(root)) {
+            if (p == t.popup) continue;
+            now_.insert(winrt::get_abi(p));
+            if (!seen.count(winrt::get_abi(p)) && logs++ < 40) {
+                auto ch = p.Child();
+                auto fe = ch.try_as<mux::FrameworkElement>();
+                Log("toast: a pop-up opened: %ls '%ls' %.0fx%.0f (sidebar %s, flyoutOpen %d, ring %d)", ch ? winrt::get_class_name(ch).c_str() : L"?",
+                    fe ? fe.Name().c_str() : L"", fe ? fe.ActualWidth() : 0.0, fe ? fe.ActualHeight() : 0.0, closed ? "closed" : "showing", (int)t.flyoutOpen,
+                    (int)active);
+            }
+        }
+        seen = now_;
+    }
     bool diaOpen = t.diaOpened;
     t.diaOpened = false;
     if (diaOpen && closed) started = false, finished = true;
@@ -6392,6 +6417,10 @@ static void UpdateDownloadsInSidebar() {
         }
         auto have = t_dlHas ? t_dl.el.get() : nullptr;
         if (have && (muxm::VisualTreeHelper::GetParent(have) != footer)) have = nullptr, t_dlHas = false;  // (Dia took it back)
+        // Stay with the toolbar's button we have while its toolbar is still showing (two toolbars show while switching
+        // profiles: taking turns between them moved the button back and forth).
+        if (have && mine && mine != have)
+            if (auto from = t_dl.from.get(); from && from.try_as<mux::FrameworkElement>() && ShownOnScreen(from.try_as<mux::FrameworkElement>())) mine = have;
         if (!mine || mine == have) {
             if (have) {  // keep it on the footer's row, whatever Dia does to the sidebar's layout
                 if (muxc::Grid::GetRow(have) != muxc::Grid::GetRow(switcher)) muxc::Grid::SetRow(have, muxc::Grid::GetRow(switcher));
@@ -6417,6 +6446,7 @@ static void UpdateDownloadsInSidebar() {
         mine.HorizontalAlignment(mux::HorizontalAlignment::Left);
         mine.VerticalAlignment(mux::VerticalAlignment::Bottom);
         mine.Margin({15, 0, 0, 3});
+        mine.Opacity(0);  // (not seen until PlaceDownloads has put it where it belongs)
         // Dia keeps the toolbar's palette (hover and pressed fills, ...) in the toolbar's resources, which the
         // button no longer inherits: give it the app's own brushes for those keys, as the Arc address field gets.
         for (mux::DependencyObject d = from; d; d = muxm::VisualTreeHelper::GetParent(d)) {
