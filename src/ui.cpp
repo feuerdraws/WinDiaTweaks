@@ -6030,6 +6030,7 @@ struct DownloadToast {
     bool animLeaving = false;
     bool overBox = false, flyoutOpen = false, pendingOpen = false, wasActive = false;
     ULONGLONG oursAt = 0, userAt = 0;  // (when we opened the pop-up; when the user last pressed or typed on the button)
+    ULONGLONG openingUntil = 0;  // (the pop-up was asked for and is on its way: it takes about a second to show)
     ULONGLONG lastOpenAt = 0, hideTryAt = 0;  // (when we last opened the pop-up; when Hide was last tried)
     int hideTries = 0;
     bool diaOpened = false;            // (Dia opened the pop-up by itself: a download ended, even a tiny one)
@@ -6180,6 +6181,7 @@ static void OpenDownloadsFlyout(const mux::FrameworkElement& dl, const mux::Fram
     if (!f) return Log("downloads: no history flyout to open");
     if (t.flyoutOpen) return;
     t.oursAt = t.lastOpenAt = GetTickCount64();
+    t.openingUntil = t.oursAt + 3000;
     Log("downloads: focus before opening the pop-up: %ls", FocusName(root));
     if (fromBox && t.sink) t.sink.Focus(mux::FocusState::Programmatic);
     t.autoOpen = autoClose, t.popHover = false, t.hideTries = 0;
@@ -6315,6 +6317,7 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
                 auto& t = t_toast;
                 ULONGLONG now = GetTickCount64();
                 t.flyoutOpen = true;
+                t.openingUntil = 0;
                 if (t.autoOpen) t.autoAt = now + (ULONGLONG)kPopupStay;  // (counted from when it shows, not from the request)
                 if (now < t.oursAt + 1000 || now < t.userAt + 1500) return;
                 // Not us and not the user: Dia shows it when a download ends (the ring doesn't show for tiny files).
@@ -6428,7 +6431,7 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
             OpenDownloadsFlyout(el, t.box, root, true);
             Log("toast: history pop-up opened");
         }
-        if (now >= t.minUntil && now >= t.arrivedAt && !t.overBox && !t.flyoutOpen && !t.pendingOpen) {
+        if (now >= t.minUntil && now >= t.arrivedAt && !t.overBox && !t.flyoutOpen && !t.pendingOpen && now >= t.openingUntil) {
             t.phase = 3;
             ToastSlide(ToastX(), ToastOff(), 280, true);
         }
