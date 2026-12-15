@@ -6182,9 +6182,9 @@ static void OpenDownloadsFlyout(const mux::FrameworkElement& dl, const mux::Fram
     t.oursAt = t.lastOpenAt = GetTickCount64();
     Log("downloads: focus before opening the pop-up: %ls", FocusName(root));
     if (fromBox && t.sink) t.sink.Focus(mux::FocusState::Programmatic);
-    f.ShowAt(anchor);
     t.autoOpen = autoClose, t.popHover = false, t.hideTries = 0;
-    t.autoAt = GetTickCount64() + (ULONGLONG)kPopupStay;
+    t.autoAt = GetTickCount64() + 5000;  // (restarted when it is actually showing, in the Opened handler)
+    f.ShowAt(anchor);
 }
 
 static void BuildToast(const mux::XamlRoot& root, const mux::FrameworkElement& dl) {
@@ -6315,6 +6315,7 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
                 auto& t = t_toast;
                 ULONGLONG now = GetTickCount64();
                 t.flyoutOpen = true;
+                if (t.autoOpen) t.autoAt = now + (ULONGLONG)kPopupStay;  // (counted from when it shows, not from the request)
                 if (now < t.oursAt + 1000 || now < t.userAt + 1500) return;
                 // Not us and not the user: Dia shows it when a download ends (the ring doesn't show for tiny files).
                 t.diaOpened = true, t.autoOpen = true, t.popHover = false, t.hideTries = 0;
