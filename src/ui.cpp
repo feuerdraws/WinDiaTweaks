@@ -5412,6 +5412,7 @@ struct DownloadsMoved {
 };
 static thread_local DownloadsMoved t_dl;
 static thread_local bool t_dlHas = false;
+static thread_local bool t_dlInBox = false;  // (the real button sits in the focus-mode box, see downloadsFlyIn)
 // The footer row (the profile switcher's host) made taller for the button's margins; Dia's height to put back.
 struct DownloadsFooter {
     winrt::weak_ref<mux::FrameworkElement> sw;
@@ -5439,6 +5440,7 @@ static void RestoreDownloadsFooter() {
 static void ReturnDownloads() {
     if (!t_dlHas) return;
     t_dlHas = false;
+    t_dlInBox = false;
     auto el = t_dl.el.get();
     if (!el) return;
     try {
@@ -6021,6 +6023,9 @@ struct DownloadToast {
     muxc::Border box{nullptr}, hover{nullptr};
     muxc::Button sink{nullptr};  // (takes focus before the pop-up opens, so closing it doesn't hand focus back into the closed sidebar)
     muxc::ProgressRing ring{nullptr};
+    muxc::Grid inner{nullptr};         // (what the box holds)
+    muxc::FontIcon icon{nullptr};      // (our own icon, hidden while the real button is in the box)
+    bool dock = false;                 // the real Downloads button lives in the box, which stays open (invisible) while the sidebar is closed
     muxm::TranslateTransform tr{nullptr};
     muxa::Storyboard sb{nullptr};
     int phase = 0;  // 0 away, 1 here, 3 leaving
@@ -6078,7 +6083,13 @@ static void ToastSlide(double from, double to, int ms, bool leaving) {
         if (t.animAt && t.animTo != to) return;  // (another slide took over)
         t.tr.X(to);
         if (leaving && t.phase == 3) {
-            t.popup.IsOpen(false);
+            if (t.dock) {  // (stays open, unseen, with the real button in it)
+                t.box.Opacity(0);
+                t.box.IsHitTestVisible(false);
+                t.tr.X(0);
+            } else {
+                t.popup.IsOpen(false);
+            }
             t.phase = 0;
         }
     });
@@ -6204,6 +6215,7 @@ static void BuildToast(const mux::XamlRoot& root, const mux::FrameworkElement& d
     t.tr.X(ToastOff());
     t.box.RenderTransform(t.tr);
     muxc::Grid inner;
+    t.inner = inner;
     t.hover = muxc::Border();
     t.hover.Opacity(0);
     t.hover.IsHitTestVisible(false);
@@ -6229,6 +6241,7 @@ static void BuildToast(const mux::XamlRoot& root, const mux::FrameworkElement& d
     inner.Children().Append(t.hover);
     inner.Children().Append(t.ring);
     inner.Children().Append(icon);
+    t.icon = icon;
     t.box.Child(inner);
     t.sink = muxc::Button();
     t.sink.Width(1), t.sink.Height(1);
@@ -6247,7 +6260,7 @@ static void BuildToast(const mux::XamlRoot& root, const mux::FrameworkElement& d
         try {
             auto el = weak.get();
             auto root = rootWeak.get();
-            if (el && root) OpenDownloadsFlyout(el, t_toast.box, root, true, false);  // (opened by a click: stays until a click outside)
+            if (el && root && !t_toast.dock) OpenDownloadsFlyout(el, t_toast.box, root, true, false);  // (opened by a click: stays until a click outside)
         } catch (...) {
         }
     });
@@ -6406,7 +6419,8 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
             t.popup.HorizontalOffset(0);
             t.popup.VerticalOffset(content.ActualHeight() - ToastHostH() - 4);
             if (t.phase == 0) {
-                t.popup.IsOpen(true);
+                if (t.dock) t.box.Opacity(1), t.box.IsHitTestVisible(true);
+                else t.popup.IsOpen(true);
                 t.phase = 1;
                 ToastSlide(ToastOff(), 0, 320, false);
                 t.arrivedAt = now + 340;
@@ -6420,11 +6434,13 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
             if (finished) t.pendingOpen = true;
         }
         if (t.phase != 1) return;
-        if (active) {
-            t.ring.Visibility(mux::Visibility::Visible);
-            t.ring.Value((std::clamp)(ring.Value(), 0.0, 1.0));
-        } else {
-            t.ring.Visibility(mux::Visibility::Collapsed);
+        if (!t.dock) {  // (with the real button in the box, its own ring shows the progress)
+            if (active) {
+                t.ring.Visibility(mux::Visibility::Visible);
+                t.ring.Value((std::clamp)(ring.Value(), 0.0, 1.0));
+            } else {
+                t.ring.Visibility(mux::Visibility::Collapsed);
+            }
         }
         if (t.pendingOpen && now >= t.arrivedAt) {
             t.pendingOpen = false;
@@ -6440,9 +6456,90 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
     }
 }
 
+static bool SidebarClosedFor(const mux::XamlRoot& root) {
+    for (auto h : FindNodes(L"SidebarBorder")) {
+        auto sb = Obj<mux::FrameworkElement>(h);
+        if (sb && sb.XamlRoot() == root) return !ShownOnScreen(sb) || sb.ActualWidth() < 1;
+    }
+    return false;
+}
+
+// downloadsFlyIn: with the sidebar closed, the real Downloads button lives in the box, which stays open and unseen
+// at the bottom left; Dia's "file flies to the Downloads button" animation then has a button to land on.
+static void DockDownloadsInBox(const mux::FrameworkElement& have, const mux::XamlRoot& root) {
+    auto& t = t_toast;
+    auto content = root.Content().try_as<mux::FrameworkElement>();
+    if (!content) return;
+    if (!t.popup) BuildToast(root, have);
+    StyleToast(root, have);
+    if (auto cur = muxm::VisualTreeHelper::GetParent(have).try_as<muxc::Panel>()) {
+        uint32_t i;
+        if (cur.Children().IndexOf(have, i)) cur.Children().RemoveAt(i);
+    }
+    have.Margin({0, 0, 0, 0});
+    have.HorizontalAlignment(mux::HorizontalAlignment::Center);
+    have.VerticalAlignment(mux::VerticalAlignment::Center);
+    have.Opacity(1);
+    muxc::Grid::SetRow(have, 0), muxc::Grid::SetRowSpan(have, 1), muxc::Grid::SetColumn(have, 0), muxc::Grid::SetColumnSpan(have, 1);
+    t.inner.Children().Append(have);
+    t.ring.Visibility(mux::Visibility::Collapsed);
+    t.icon.Visibility(mux::Visibility::Collapsed);
+    t.hover.Visibility(mux::Visibility::Collapsed);
+    t.box.Opacity(0);
+    t.box.IsHitTestVisible(false);
+    if (t.sb) t.sb.Stop();
+    t.animAt = 0;
+    t.tr.X(0);
+    t.phase = 0;
+    t.dock = true;
+    t_dlInBox = true;
+    t.popup.HorizontalOffset(0);
+    t.popup.VerticalOffset(content.ActualHeight() - ToastHostH() - 4);
+    t.popup.IsOpen(true);
+    Log("downloads: the real button is in the box (sidebar closed)");
+}
+
+static void UndockDownloads(const mux::FrameworkElement& have, const muxc::Grid& footer, const mux::FrameworkElement& switcher) {
+    auto& t = t_toast;
+    if (auto cur = muxm::VisualTreeHelper::GetParent(have).try_as<muxc::Panel>()) {
+        uint32_t i;
+        if (cur.Children().IndexOf(have, i)) cur.Children().RemoveAt(i);
+    }
+    t.dock = false;
+    t_dlInBox = false;
+    if (t.ring) t.ring.Visibility(mux::Visibility::Visible);
+    if (t.icon) t.icon.Visibility(mux::Visibility::Visible);
+    if (t.hover) t.hover.Visibility(mux::Visibility::Visible);
+    ToastAway();
+    have.HorizontalAlignment(mux::HorizontalAlignment::Left);
+    have.VerticalAlignment(mux::VerticalAlignment::Bottom);
+    have.Margin({15, 0, 0, 3});
+    have.Opacity(0);  // (not seen until PlaceDownloads has put it where it belongs)
+    muxc::Grid::SetRow(have, muxc::Grid::GetRow(switcher));
+    muxc::Grid::SetRowSpan(have, 1);
+    muxc::Grid::SetColumn(have, muxc::Grid::GetColumn(switcher));
+    muxc::Grid::SetColumnSpan(have, muxc::Grid::GetColumnSpan(switcher));
+    footer.Children().Append(have);
+    Log("downloads: the real button is back in the sidebar");
+}
+
+// The button went back to a toolbar, or the tweak is off: the box (if it was holding the button) closes too.
+static void ReturnDownloadsAll() {
+    bool wasInBox = t_dlInBox;
+    ReturnDownloads();
+    if (wasInBox || t_toast.dock) {
+        auto& t = t_toast;
+        t.dock = false;
+        if (t.ring) t.ring.Visibility(mux::Visibility::Visible);
+        if (t.icon) t.icon.Visibility(mux::Visibility::Visible);
+        if (t.hover) t.hover.Visibility(mux::Visibility::Visible);
+        ToastAway();
+    }
+}
+
 static void UpdateDownloadsInSidebar() {
     if (!Engine_TweakOn(L"downloadsInSidebar")) {
-        ReturnDownloads();
+        ReturnDownloadsAll();
         RestoreDownloadsFooter();
         return;
     }
@@ -6471,7 +6568,10 @@ static void UpdateDownloadsInSidebar() {
             }
         }
         auto have = t_dlHas ? t_dl.el.get() : nullptr;
-        if (have && (muxm::VisualTreeHelper::GetParent(have) != footer)) have = nullptr, t_dlHas = false;  // (Dia took it back)
+        if (have && (muxm::VisualTreeHelper::GetParent(have) != footer)) {
+            bool inBox = t_dlInBox && t_toast.inner && muxm::VisualTreeHelper::GetParent(have) == t_toast.inner;
+            if (!inBox) have = nullptr, t_dlHas = false, t_dlInBox = false;  // (Dia took it back)
+        }
         // Two toolbars can show at once while switching profiles, taking turns in being found first: only
         // move the button once the same toolbar's has been found a few ticks in a row.
         if (have && mine && mine != have) {
@@ -6483,6 +6583,17 @@ static void UpdateDownloadsInSidebar() {
             if (seen < 4) mine = have;
         }
         if (!mine || mine == have) {
+            if (have && Engine_TweakOn(L"downloadsFlyIn") && SidebarClosedFor(root)) {
+                if (!t_dlInBox) DockDownloadsInBox(have, root);
+                if (t_dlInBox) {  // (the box follows the window's size; the pop-up and the reveal logic run as usual)
+                    if (auto content = root.Content().try_as<mux::FrameworkElement>())
+                        t_toast.popup.VerticalOffset(content.ActualHeight() - ToastHostH() - 4);
+                    TuneDownloadsFlyout(have, root);
+                    UpdateDownloadReveal(have, root);
+                }
+                return;
+            }
+            if (have && t_dlInBox) UndockDownloads(have, footer, switcher);
             if (have) {  // keep it on the footer's row, whatever Dia does to the sidebar's layout
                 if (muxc::Grid::GetRow(have) != muxc::Grid::GetRow(switcher)) muxc::Grid::SetRow(have, muxc::Grid::GetRow(switcher));
                 PlaceDownloads(have, footer, switcher);
@@ -6494,7 +6605,7 @@ static void UpdateDownloadsInSidebar() {
             }
             return;
         }
-        ReturnDownloads();  // the previous tab's
+        ReturnDownloadsAll();  // the previous tab's
         auto from = muxm::VisualTreeHelper::GetParent(mine).try_as<muxc::Panel>();
         uint32_t idx;
         if (!from || !from.Children().IndexOf(mine, idx)) return;
