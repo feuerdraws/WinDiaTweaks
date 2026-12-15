@@ -5489,6 +5489,14 @@ static void PlaceDownloads(const mux::FrameworkElement& el, const muxc::Grid& fo
         logoLeft = src.TransformToVisual(footer).TransformPoint({0, 0}).X;
         logoW = src.ActualWidth();
     }
+    {   // (diagnostic) what the button measures while Dia's flash-and-bounce plays
+        static thread_local double lw = -1, lh = -1, lrw = -1, lrx = -1;
+        static thread_local int logs = 0;
+        if ((std::abs(lw - w) > 0.5 || std::abs(lh - h) > 0.5 || std::abs(lrw - rw) > 0.5 || std::abs(lrx - rx) > 0.5) && logs++ < 40) {
+            Log("downloads: button measures %.1fx%.1f, square %.1fx%.1f at %.1f,%.1f, margin %.1f,%.1f", w, h, rw, rh, rx, ry, el.Margin().Left, el.Margin().Bottom);
+            lw = w, lh = h, lrw = rw, lrx = rx;
+        }
+    }
     double gap = (std::max)(2.0, logoLeft + (logoW - rw) / 2);  // the visible left margin: also the bottom and top ones
     double bottom = (std::max)(0.0, gap - (h - ry - rh));
     mux::Thickness m{gap - rx, 0, 0, bottom};
@@ -6442,10 +6450,16 @@ static void UpdateDownloadsInSidebar() {
         }
         auto have = t_dlHas ? t_dl.el.get() : nullptr;
         if (have && (muxm::VisualTreeHelper::GetParent(have) != footer)) have = nullptr, t_dlHas = false;  // (Dia took it back)
-        // Stay with the toolbar's button we have while its toolbar is still showing (two toolbars show while switching
-        // profiles: taking turns between them moved the button back and forth).
-        if (have && mine && mine != have)
-            if (auto from = t_dl.from.get(); from && from.try_as<mux::FrameworkElement>() && ShownOnScreen(from.try_as<mux::FrameworkElement>())) mine = have;
+        // Two toolbars can show at once while switching profiles, taking turns in being found first: only
+        // move the button once the same toolbar's has been found a few ticks in a row.
+        if (have && mine && mine != have) {
+            static thread_local void* cand = nullptr;
+            static thread_local int seen = 0;
+            void* now = winrt::get_abi(mine);
+            seen = (cand == now) ? seen + 1 : 1;
+            cand = now;
+            if (seen < 4) mine = have;
+        }
         if (!mine || mine == have) {
             if (have) {  // keep it on the footer's row, whatever Dia does to the sidebar's layout
                 if (muxc::Grid::GetRow(have) != muxc::Grid::GetRow(switcher)) muxc::Grid::SetRow(have, muxc::Grid::GetRow(switcher));
