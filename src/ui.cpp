@@ -5908,6 +5908,26 @@ static void LearnSidebarLook(const mux::FrameworkElement& sb) {
 
 // (Temporary) What Dia's sidebar looks like in each of its states (closed, floating out on hover, docked),
 // logged when the state changes: how the floating one is opened and what the left-edge hover zone is.
+// (Temporary) New kinds of element showing up in the tree, logged once each: to find what Dia's new
+// "file flies to the Downloads button" animation is made of.
+static void ProbeNewElements() {
+    if (!Engine_TweakOn(L"downloadsInSidebar")) return;
+    static thread_local unsigned long long rev = ~0ull;
+    static thread_local bool first = true;
+    static thread_local std::set<std::wstring> seen;
+    static thread_local int budget = 150;
+    auto r = Engine_TreeRevision();
+    if (r == rev || budget <= 0) return;
+    rev = r;
+    Engine_ForEachNode([&](const NodeRef& n) {
+        auto key = n.type + L"|" + n.name;
+        if (!seen.insert(key).second || first || budget <= 0) return;
+        budget--;
+        Log("new element: %ls '%ls'", n.type.c_str(), n.name.c_str());
+    });
+    first = false;
+}
+
 static void ProbeSidebarStates() {
     if (!Engine_TweakOn(L"downloadsInSidebar")) return;
     static thread_local std::map<void*, int> last;
@@ -5999,6 +6019,7 @@ struct DownloadToast {
     bool overBox = false, flyoutOpen = false, pendingOpen = false, wasActive = false;
     ULONGLONG oursAt = 0, userAt = 0;  // (when we opened the pop-up; when the user last pressed or typed on the button)
     bool diaOpened = false;            // (Dia opened the pop-up by itself: a download ended, even a tiny one)
+    bool closedPrev = true;
     int evStart = 0, evFinish = 0;  // (changes of the ring seen between two ticks)
     bool autoOpen = false, popHover = false;  // (the pop-up was opened by us after a download; the pointer has been on it)
     int styleLogs = 0;
@@ -6331,12 +6352,16 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
     }
     bool diaOpen = t.diaOpened;
     t.diaOpened = false;
-    if (diaOpen && closed) started = false, finished = true;
+    // Dia floats the sidebar the moment it opens its pop-up, so the sidebar was closed a tick before.
+    bool wasClosed = t.closedPrev;
+    t.closedPrev = closed;
+    bool boxMode = closed || (t.phase && !SidebarDocked(root));  // (the box stays while the sidebar flashes)
+    if (diaOpen && (closed || wasClosed)) started = false, finished = true, boxMode = true;
     t.wasActive = active;
     try {
         UpdateDownloadsAutoClose(el, root);
         if (!content) return;
-        if (!closed) {  // the sidebar is showing: its own button shows the progress; the pop-up opens from it
+        if (!boxMode) {  // the sidebar is showing: its own button shows the progress; the pop-up opens from it
             if (t.phase) ToastAway();
             if (finished && !t.flyoutOpen) {
                 Log("downloads: a download finished (the sidebar is showing): opening the pop-up");
@@ -11212,6 +11237,7 @@ bool Ui_Tick() {
         UpdateDownloadsPopup();
         UpdateDownloadsInSidebar();
         ProbeSidebarStates();
+        ProbeNewElements();
         if (tick % 5 == 0) {
             stage = "settings";
             ScanForSettings();
