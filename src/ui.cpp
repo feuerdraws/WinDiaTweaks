@@ -5478,8 +5478,12 @@ static void PlaceDownloads(const mux::FrameworkElement& el, const muxc::Grid& fo
     // The square that is drawn, in the button's own coordinates.
     double rx = 0, ry = 0, rw = w, rh = h;
     if (auto rect = FindByName(el, L"BackgroundRect"); rect && rect.ActualWidth() > 0 && rect.ActualHeight() > 0) {
-        auto at = rect.TransformToVisual(el).TransformPoint({0, 0});
-        rx = at.X, ry = at.Y, rw = rect.ActualWidth(), rh = rect.ActualHeight();
+        // Where its layout puts it, without the bounce Dia plays on it (TransformToVisual would follow that).
+        double ox = 0, oy = 0;
+        mux::DependencyObject d = rect;
+        for (int i = 0; d && d != el && i < 20; i++, d = muxm::VisualTreeHelper::GetParent(d))
+            if (auto u = d.try_as<mux::UIElement>()) ox += u.ActualOffset().x, oy += u.ActualOffset().y;
+        rx = ox, ry = oy, rw = rect.ActualWidth(), rh = rect.ActualHeight();
     }
     // The logo's own square, in the footer's coordinates.
     double logoLeft = 11.2, logoW = rw;
@@ -6026,6 +6030,8 @@ struct DownloadToast {
     bool animLeaving = false;
     bool overBox = false, flyoutOpen = false, pendingOpen = false, wasActive = false;
     ULONGLONG oursAt = 0, userAt = 0;  // (when we opened the pop-up; when the user last pressed or typed on the button)
+    ULONGLONG lastOpenAt = 0, hideTryAt = 0;  // (when we last opened the pop-up; when Hide was last tried)
+    int hideTries = 0;
     bool diaOpened = false;            // (Dia opened the pop-up by itself: a download ended, even a tiny one)
     bool closedPrev = true;
     int evStart = 0, evFinish = 0;  // (changes of the ring seen between two ticks)
@@ -6173,11 +6179,11 @@ static void OpenDownloadsFlyout(const mux::FrameworkElement& dl, const mux::Fram
     auto f = DownloadsFlyout(dl);
     if (!f) return Log("downloads: no history flyout to open");
     if (t.flyoutOpen) return;
-    t.oursAt = GetTickCount64();
+    t.oursAt = t.lastOpenAt = GetTickCount64();
     Log("downloads: focus before opening the pop-up: %ls", FocusName(root));
     if (fromBox && t.sink) t.sink.Focus(mux::FocusState::Programmatic);
     f.ShowAt(anchor);
-    t.autoOpen = autoClose, t.popHover = false;
+    t.autoOpen = autoClose, t.popHover = false, t.hideTries = 0;
     t.autoAt = GetTickCount64() + (ULONGLONG)kPopupStay;
 }
 
@@ -6278,9 +6284,14 @@ static void UpdateDownloadsAutoClose(const mux::FrameworkElement& el, const mux:
                           })), true);
         }
     }
-    if (!t.popHover && GetTickCount64() >= t.autoAt) {
+    ULONGLONG now = GetTickCount64();
+    if (!t.popHover && now >= t.autoAt && now >= t.hideTryAt) {
+        t.hideTryAt = now + 400;
         if (auto f = DownloadsFlyout(el)) f.Hide();
-        Log("downloads: the pop-up closed by itself");
+        if (t.hideTries++ == 0) Log("downloads: the pop-up closed by itself");
+        if (t.hideTries > 1)  // (Hide alone didn't take: close its pop-up)
+            for (auto const& p : muxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(root))
+                if (p != t.popup && p.Child().try_as<muxc::FlyoutPresenter>()) p.IsOpen(false);
     }
 }
 
@@ -6306,7 +6317,7 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
                 t.flyoutOpen = true;
                 if (now < t.oursAt + 1000 || now < t.userAt + 1500) return;
                 // Not us and not the user: Dia shows it when a download ends (the ring doesn't show for tiny files).
-                t.diaOpened = true, t.autoOpen = true, t.popHover = false;
+                t.diaOpened = true, t.autoOpen = true, t.popHover = false, t.hideTries = 0;
                 t.autoAt = now + (ULONGLONG)kPopupStay;
                 Log("downloads: Dia opened the history pop-up by itself");
             });
@@ -6360,6 +6371,13 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
     }
     bool diaOpen = t.diaOpened;
     t.diaOpened = false;
+    if (diaOpen && t.lastOpenAt && GetTickCount64() < t.lastOpenAt + 20000) {
+        // Dia shows its pop-up again some seconds after a big download (once it has checked the file), when we
+        // already showed it at the end of the progress: close it right away, and don't bring the box back.
+        diaOpen = false;
+        t.autoOpen = true, t.popHover = false, t.autoAt = 0;
+        Log("downloads: Dia's second pop-up for the same download: closing it");
+    }
     // Dia floats the sidebar the moment it opens its pop-up, so the sidebar was closed a tick before.
     bool wasClosed = t.closedPrev;
     t.closedPrev = closed;
