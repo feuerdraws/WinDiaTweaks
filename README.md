@@ -6,7 +6,7 @@
 
 Customize how [Dia](https://www.diabrowser.com) looks on Windows, with every option right inside Dia's Settings.
 
-Unofficial and not affiliated with The Browser Company. Windows 11 x64, Dia for Windows (tested with 1.5.0.588).
+Unofficial and not affiliated with The Browser Company. Windows 11 x64, Dia for Windows (tested with 1.11.0.973, Early Birds channel).
 
 This is a community-maintained fork of [zioder/WinDiaTweaks](https://github.com/zioder/WinDiaTweaks), which stopped publishing releases and merging pull requests. Releases, the installer and the in-app updater all come from this repository.
 
