@@ -6310,16 +6310,14 @@ static void UpdateDownloadsAutoClose(const mux::FrameworkElement& el, const mux:
     }
 }
 
+static bool SidebarClosedFor(const mux::XamlRoot& root);
+
 static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::XamlRoot& root) {
     auto& t = t_toast;
     auto ring = FindByName(el, L"DownloadProgress").try_as<muxc::ProgressRing>();
     if (!ring) return;
     bool active = ring.IsActive() && ring.Visibility() == mux::Visibility::Visible && ring.Opacity() > 0;
-    bool closed = false;
-    for (auto h : FindNodes(L"SidebarBorder")) {
-        auto sb = Obj<mux::FrameworkElement>(h);
-        if (sb && sb.XamlRoot() == root) closed = !ShownOnScreen(sb) || sb.ActualWidth() < 1;
-    }
+    bool closed = SidebarClosedFor(root);
     ULONGLONG now = GetTickCount64();
     auto content = root.Content().try_as<mux::FrameworkElement>();
     // Know when Dia's pop-up is open (it's closed by a click outside it).
@@ -6457,11 +6455,42 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
 }
 
 static bool SidebarClosedFor(const mux::XamlRoot& root) {
+    bool any = false;
     for (auto h : FindNodes(L"SidebarBorder")) {
         auto sb = Obj<mux::FrameworkElement>(h);
-        if (sb && sb.XamlRoot() == root) return !ShownOnScreen(sb) || sb.ActualWidth() < 1;
+        if (!sb || sb.XamlRoot() != root) continue;
+        any = true;
+        if (ShownOnScreen(sb) && sb.ActualWidth() >= 1) return false;  // (any one showing: docked or floating)
     }
-    return false;
+    return any;
+}
+
+// Takes the real button out of whatever holds it. The box's grid is asked directly: while the box's pop-up is
+// closed its contents are not in the live tree, and GetParent says nothing about them then.
+static void DetachDownloads(const mux::FrameworkElement& el) {
+    if (auto cur = muxm::VisualTreeHelper::GetParent(el).try_as<muxc::Panel>()) {
+        uint32_t i;
+        if (cur.Children().IndexOf(el, i)) cur.Children().RemoveAt(i);
+    }
+    uint32_t i;
+    if (t_toast.inner && t_toast.inner.Children().IndexOf(el, i)) t_toast.inner.Children().RemoveAt(i);
+}
+
+static bool InTheBox(const mux::FrameworkElement& el) {
+    uint32_t i;
+    return t_toast.inner && t_toast.inner.Children().IndexOf(el, i);
+}
+
+// The box is not holding the button any more (or the tweak is off): its stand-in parts show again.
+static void ClearDockState() {
+    auto& t = t_toast;
+    t_dlInBox = false;
+    if (!t.dock) return;
+    t.dock = false;
+    if (t.ring) t.ring.Visibility(mux::Visibility::Visible);
+    if (t.icon) t.icon.Visibility(mux::Visibility::Visible);
+    if (t.hover) t.hover.Visibility(mux::Visibility::Visible);
+    ToastAway();
 }
 
 // downloadsFlyIn: with the sidebar closed, the real Downloads button lives in the box, which stays open and unseen
@@ -6472,10 +6501,7 @@ static void DockDownloadsInBox(const mux::FrameworkElement& have, const mux::Xam
     if (!content) return;
     if (!t.popup) BuildToast(root, have);
     StyleToast(root, have);
-    if (auto cur = muxm::VisualTreeHelper::GetParent(have).try_as<muxc::Panel>()) {
-        uint32_t i;
-        if (cur.Children().IndexOf(have, i)) cur.Children().RemoveAt(i);
-    }
+    DetachDownloads(have);
     have.Margin({0, 0, 0, 0});
     have.HorizontalAlignment(mux::HorizontalAlignment::Center);
     have.VerticalAlignment(mux::VerticalAlignment::Center);
@@ -6501,10 +6527,7 @@ static void DockDownloadsInBox(const mux::FrameworkElement& have, const mux::Xam
 
 static void UndockDownloads(const mux::FrameworkElement& have, const muxc::Grid& footer, const mux::FrameworkElement& switcher) {
     auto& t = t_toast;
-    if (auto cur = muxm::VisualTreeHelper::GetParent(have).try_as<muxc::Panel>()) {
-        uint32_t i;
-        if (cur.Children().IndexOf(have, i)) cur.Children().RemoveAt(i);
-    }
+    DetachDownloads(have);
     t.dock = false;
     t_dlInBox = false;
     if (t.ring) t.ring.Visibility(mux::Visibility::Visible);
@@ -6526,15 +6549,15 @@ static void UndockDownloads(const mux::FrameworkElement& have, const muxc::Grid&
 // The button went back to a toolbar, or the tweak is off: the box (if it was holding the button) closes too.
 static void ReturnDownloadsAll() {
     bool wasInBox = t_dlInBox;
+    if (wasInBox || t_toast.dock)
+        if (auto el = t_dlHas ? t_dl.el.get() : nullptr) {
+            try {
+                DetachDownloads(el);
+            } catch (...) {
+            }
+        }
     ReturnDownloads();
-    if (wasInBox || t_toast.dock) {
-        auto& t = t_toast;
-        t.dock = false;
-        if (t.ring) t.ring.Visibility(mux::Visibility::Visible);
-        if (t.icon) t.icon.Visibility(mux::Visibility::Visible);
-        if (t.hover) t.hover.Visibility(mux::Visibility::Visible);
-        ToastAway();
-    }
+    if (wasInBox || t_toast.dock) ClearDockState();
 }
 
 static void UpdateDownloadsInSidebar() {
@@ -6559,18 +6582,27 @@ static void UpdateDownloadsInSidebar() {
         auto root = footer.XamlRoot();
         // The toolbar on screen (the first, in split view) and its button.
         mux::FrameworkElement mine{nullptr};
+        int nBars = 0, nShown = 0, nWithButton = 0;
         for (auto h : FindNodes(L"NavigationBarContent")) {
             auto bar = Obj<mux::FrameworkElement>(h);
-            if (!bar || bar.XamlRoot() != root || !ShownOnScreen(bar)) continue;
-            if (auto dl = FindByName(bar, L"DownloadsHost")) {
-                mine = dl;
-                break;
-            }
+            if (!bar || bar.XamlRoot() != root) continue;
+            nBars++;
+            bool shown = ShownOnScreen(bar);
+            if (shown) nShown++;
+            auto dl = FindByName(bar, L"DownloadsHost");
+            if (dl) nWithButton++;
+            if (shown && dl && !mine) mine = dl;
         }
         auto have = t_dlHas ? t_dl.el.get() : nullptr;
         if (have && (muxm::VisualTreeHelper::GetParent(have) != footer)) {
-            bool inBox = t_dlInBox && t_toast.inner && muxm::VisualTreeHelper::GetParent(have) == t_toast.inner;
-            if (!inBox) have = nullptr, t_dlHas = false, t_dlInBox = false;  // (Dia took it back)
+            bool inBox = t_dlInBox && InTheBox(have);
+            if (!inBox) {  // (Dia took it back)
+                auto par = muxm::VisualTreeHelper::GetParent(have);
+                Log("downloads: the button is not where it was put any more (parent %ls, in the box %d)",
+                    par ? winrt::get_class_name(par).c_str() : L"none", (int)t_dlInBox);
+                have = nullptr, t_dlHas = false;
+                ClearDockState();
+            }
         }
         // Two toolbars can show at once while switching profiles, taking turns in being found first: only
         // move the button once the same toolbar's has been found a few ticks in a row.
@@ -6582,12 +6614,31 @@ static void UpdateDownloadsInSidebar() {
             cand = now;
             if (seen < 4) mine = have;
         }
+        {   // (diagnostic) where the button is and what the toolbars hold, logged whenever that changes
+            static thread_local std::string last;
+            static thread_local int budget = 250;
+            char buf[300];
+            bool inFooter = have && muxm::VisualTreeHelper::GetParent(have) == footer;
+            snprintf(buf, sizeof buf, "have=%d inFooter=%d inBox=%d dock=%d popupOpen=%d closed=%d bars=%d shown=%d withButton=%d mine=%s",
+                     (int)(bool)have, (int)inFooter, (int)t_dlInBox, (int)t_toast.dock, (int)(t_toast.popup && t_toast.popup.IsOpen()),
+                     (int)SidebarClosedFor(root), nBars, nShown, nWithButton, !mine ? "none" : mine == have ? "same" : "other");
+            if (budget > 0 && last != buf) {
+                last = buf;
+                budget--;
+                Log("downloads: state %s", buf);
+            }
+        }
         if (!mine || mine == have) {
             if (have && Engine_TweakOn(L"downloadsFlyIn") && SidebarClosedFor(root)) {
                 if (!t_dlInBox) DockDownloadsInBox(have, root);
                 if (t_dlInBox) {  // (the box follows the window's size; the pop-up and the reveal logic run as usual)
                     if (auto content = root.Content().try_as<mux::FrameworkElement>())
                         t_toast.popup.VerticalOffset(content.ActualHeight() - ToastHostH() - 4);
+                    if (!t_toast.popup.IsOpen()) {  // (something closed it: the button would not be laid out, and Dia's animation lands at 0,0)
+                        static thread_local int n = 0;
+                        if (n++ < 20) Log("downloads: the box pop-up had been closed: opening it again");
+                        t_toast.popup.IsOpen(true);
+                    }
                     TuneDownloadsFlyout(have, root);
                     UpdateDownloadReveal(have, root);
                 }
