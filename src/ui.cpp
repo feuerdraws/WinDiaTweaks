@@ -6560,6 +6560,33 @@ static void ReturnDownloadsAll() {
     if (wasInBox || t_toast.dock) ClearDockState();
 }
 
+// (diagnostic) Every toolbar and every Downloads button the window has, for when the tab on screen has none we can move.
+static void LogDownloadsTree(const mux::XamlRoot& root, const mux::FrameworkElement& have, const muxc::Grid& footer) {
+    static thread_local int budget = 40;
+    if (budget-- <= 0) return;
+    auto rootOk = [&](const mux::FrameworkElement& fe) { return fe && fe.XamlRoot() == root; };
+    for (auto h : FindNodes(L"NavigationBarContent")) {
+        auto bar = Obj<mux::FrameworkElement>(h);
+        std::string kids;
+        if (bar) {
+            int n = muxm::VisualTreeHelper::GetChildrenCount(bar);
+            for (int i = 0; i < n && i < 8; i++)
+                if (auto c = muxm::VisualTreeHelper::GetChild(bar, i).try_as<mux::FrameworkElement>())
+                    kids += winrt::to_string(c.Name()) + (c.Visibility() == mux::Visibility::Visible ? "," : "(hidden),");
+        }
+        Log("downloads: toolbar %llu: live=%d sameWindow=%d shown=%d size=%.0fx%.0f children=%s", (unsigned long long)h, (int)(bool)bar, (int)rootOk(bar),
+            bar ? (int)ShownOnScreen(bar) : -1, bar ? bar.ActualWidth() : 0.0, bar ? bar.ActualHeight() : 0.0, kids.c_str());
+    }
+    for (auto h : FindNodes(L"DownloadsHost")) {
+        auto el = Obj<mux::FrameworkElement>(h);
+        auto par = el ? muxm::VisualTreeHelper::GetParent(el) : nullptr;
+        auto parFe = par.try_as<mux::FrameworkElement>();
+        Log("downloads: button %llu: live=%d sameWindow=%d shown=%d size=%.0fx%.0f ours=%d inFooter=%d inBox=%d parent=%ls '%ls'", (unsigned long long)h, (int)(bool)el,
+            (int)rootOk(el), el ? (int)ShownOnScreen(el) : -1, el ? el.ActualWidth() : 0.0, el ? el.ActualHeight() : 0.0, (int)(el && have && el == have),
+            (int)(el && par == footer), (int)(el && InTheBox(el)), par ? winrt::get_class_name(par).c_str() : L"none", parFe ? parFe.Name().c_str() : L"");
+    }
+}
+
 static void UpdateDownloadsInSidebar() {
     if (!Engine_TweakOn(L"downloadsInSidebar")) {
         ReturnDownloadsAll();
@@ -6626,6 +6653,7 @@ static void UpdateDownloadsInSidebar() {
                 last = buf;
                 budget--;
                 Log("downloads: state %s", buf);
+                if (nWithButton == 0 && !mine) LogDownloadsTree(root, have, footer);  // (no button to move in the toolbar on screen)
             }
         }
         if (!mine || mine == have) {
