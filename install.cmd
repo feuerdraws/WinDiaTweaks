@@ -36,10 +36,10 @@ echo.
 if errorlevel 1 exit /b 0
 where gh >nul 2>nul || goto :starpage
 gh auth status >nul 2>nul || goto :starpage
-gh api -X PUT user/starred/zioder/WinDiaTweaks --silent >nul 2>nul || goto :starpage
+gh api -X PUT user/starred/feuerdraws/WinDiaTweaks --silent >nul 2>nul || goto :starpage
 echo Starred. Thank you!
 exit /b 0
 :starpage
-start "" https://github.com/zioder/WinDiaTweaks
+start "" https://github.com/feuerdraws/WinDiaTweaks
 echo Opened the repo page: click the Star button at the top right. Thank you!
 exit /b 0
