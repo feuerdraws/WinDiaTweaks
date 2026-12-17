@@ -4,7 +4,7 @@
 # conventional-commit type (feat, fix, ...). Settings > Patches > Updates shows these notes in Dia.
 set -euo pipefail
 tag="$1"
-repo="${GITHUB_REPOSITORY:-zioder/WinDiaTweaks}"
+repo="${GITHUB_REPOSITORY:-feuerdraws/WinDiaTweaks}"
 prev=$(git describe --tags --abbrev=0 "$tag^" 2>/dev/null || true)
 range="${prev:+$prev..}$tag"
 

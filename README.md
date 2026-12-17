@@ -6,7 +6,9 @@
 
 Customize how [Dia](https://www.diabrowser.com) looks on Windows, with every option right inside Dia's Settings.
 
-Unofficial and not affiliated with The Browser Company. Windows 11 x64, Dia for Windows (tested with 1.5.0.588).
+Unofficial and not affiliated with The Browser Company. Windows 11 x64, Dia for Windows (tested with 1.11.0.973, Early Birds channel).
+
+This is a community-maintained fork of [zioder/WinDiaTweaks](https://github.com/zioder/WinDiaTweaks), which stopped publishing releases and merging pull requests. Releases, the installer and the in-app updater all come from this repository.
 
 Inspired by [DiaTweaks](https://github.com/JaceThings/DiaTweaks) for macOS by [Jace](https://x.com/JaceThings). WinDiaTweaks brings those tweaks to Dia for Windows, rebuilt from scratch for its WinUI interface, and adds features of its own on top: an Arc-style URL bar in the sidebar, a floating Ctrl+T bar, presets and more.
 
@@ -65,10 +67,10 @@ At the top of **Patches**, **Preset** sets everything at once:
 Install [Dia](https://www.diabrowser.com), then paste this into PowerShell:
 
 ```powershell
-irm https://github.com/zioder/WinDiaTweaks/releases/latest/download/install.ps1 | iex
+irm https://github.com/feuerdraws/WinDiaTweaks/releases/latest/download/install.ps1 | iex
 ```
 
-It downloads the newest [release](https://github.com/zioder/WinDiaTweaks/releases) into `%USERPROFILE%\WinDiaTweaks\bin`, adds **Dia (Tweaks)** to the Start menu and the desktop and reopens Dia with the tweaks. Open Dia from **Dia (Tweaks)** from now on, then go to **Settings → Patches**.
+It downloads the newest [release](https://github.com/feuerdraws/WinDiaTweaks/releases) into `%USERPROFILE%\WinDiaTweaks\bin`, adds **Dia (Tweaks)** to the Start menu and the desktop and reopens Dia with the tweaks. Open Dia from **Dia (Tweaks)** from now on, then go to **Settings → Patches**.
 
 ### Build it yourself
 
@@ -85,7 +87,7 @@ Prefer to compile it from the code here?
 3. Paste this into PowerShell:
 
    ```powershell
-   git clone https://github.com/zioder/WinDiaTweaks.git "$HOME\WinDiaTweaks"; & "$HOME\WinDiaTweaks\install.cmd"
+   git clone https://github.com/feuerdraws/WinDiaTweaks.git "$HOME\WinDiaTweaks"; & "$HOME\WinDiaTweaks\install.cmd"
    ```
 
 It builds WinDiaTweaks on your PC, adds **Dia (Tweaks)** to the Start menu and the desktop and reopens Dia with the tweaks. At the end it asks whether you'd like to star the repo (y/n): with the [GitHub CLI](https://cli.github.com) signed in it stars it for you, otherwise it opens the repo page. Open Dia from **Dia (Tweaks)** from now on, then go to **Settings → Patches**.
@@ -145,7 +147,7 @@ You can name a tweak by its key (`hideToolbar`) or by the title shown in Setting
 **Settings → Patches → Updates** shows the version of Dia and of WinDiaTweaks you have, and whether there's a newer one. It checks when Dia opens (switch off **Check for updates automatically** to only check when you press **Check now**), puts a badge on **Patches** when something is new, and shows what changed in the newest WinDiaTweaks. **Update** closes Dia, installs the update in a small window and reopens Dia with your patches; your choices are kept.
 
 - **Dia** updates from the same channel it was installed from (stable or release candidate).
-- **WinDiaTweaks** updates from the newest [release](https://github.com/zioder/WinDiaTweaks/releases). If you built it yourself, it runs `git pull` and rebuilds it instead.
+- **WinDiaTweaks** updates from the newest [release](https://github.com/feuerdraws/WinDiaTweaks/releases). If you built it yourself, it runs `git pull` and rebuilds it instead.
 
 Or from PowerShell: `diatweaks check` to see what's new, `diatweaks update` to install it (`diatweaks update dia` or `diatweaks update tweaks` for one of them).
 
@@ -160,6 +162,10 @@ cd "$HOME\WinDiaTweaks"; git pull; .\install.cmd
 It closes Dia, rebuilds WinDiaTweaks and reopens Dia. Your patches stay as they were, and tweaks added since show up switched off. From then on, use **Settings → Patches → Updates**.
 
 Building it yourself, if the build complains after Dia updates, delete the `gen` and `winmd` folders and run `install.cmd` again: they're made from the Dia you have installed.
+
+### Switching from the original (zioder) version
+
+If you installed WinDiaTweaks before this fork, your copy still checks the original repository for updates, which no longer has any. Run the install command above once: it replaces your copy with this fork's release, keeps your choices, and from then on **Settings → Patches → Updates** follows this fork.
 
 ## FAQ
 
@@ -198,7 +204,7 @@ Loading an add-on into another app is something antivirus software watches for. 
 
 WinDiaTweaks watches for that: after two launches in a row where Dia closes almost immediately, or two sessions in a row that end in a crash (however long Dia ran first), the next launch skips the tweaks (safe mode). Once things are sorted, re-enable them from the button at the top of **Settings → Patches**.
 
-When Dia crashes with the tweaks loaded, WinDiaTweaks writes what it saw to `crash.log` in its folder (`bin` for an installed release): Swift's `Fatal error` message, the crashing stack and which tweaks were on. Dia's own crash reporter (`swift-backtrace.exe`) often dies before it can show anything, so please attach `crash.log` and `tap.log` to the issue (the [bug report form](https://github.com/zioder/WinDiaTweaks/issues/new?template=bug_report.md) lists what to include).
+When Dia crashes with the tweaks loaded, WinDiaTweaks writes what it saw to `crash.log` in its folder (`bin` for an installed release): Swift's `Fatal error` message, the crashing stack and which tweaks were on. Dia's own crash reporter (`swift-backtrace.exe`) often dies before it can show anything, so please attach `crash.log` and `tap.log` to the issue (the [bug report form](https://github.com/feuerdraws/WinDiaTweaks/issues/new?template=bug_report.md) lists what to include).
 
 After Dia updates, if you build WinDiaTweaks yourself, delete `gen` and `winmd` and run `build.cmd` again, so it's built against the WinUI that ships with the new Dia.
 
@@ -212,14 +218,9 @@ Run `uninstall.cmd` in the WinDiaTweaks folder (`bin` for an installed release).
 
 The idea, the tweak list and the Settings → Patches design come from [DiaTweaks](https://github.com/JaceThings/DiaTweaks) by [Jace](https://x.com/JaceThings). Thank you! WinDiaTweaks is an independent Windows version and isn't maintained by Jace.
 
-Dia is a trademark of The Browser Company. This project isn't affiliated with, endorsed by or supported by The Browser Company. Please don't report WinDiaTweaks problems to them; [open an issue here](https://github.com/zioder/WinDiaTweaks/issues) instead.
+WinDiaTweaks for Windows was created by [zioder](https://github.com/zioder); this fork continues it. Thank you!
 
-## Support
-
-If WinDiaTweaks is useful to you, you can support its development:
-
-- [GitHub Sponsors](https://github.com/sponsors/zioder)
-- [Buy Me a Coffee](https://buymeacoffee.com/zioder)
+Dia is a trademark of The Browser Company. This project isn't affiliated with, endorsed by or supported by The Browser Company. Please don't report WinDiaTweaks problems to them; [open an issue here](https://github.com/feuerdraws/WinDiaTweaks/issues) instead.
 
 ## Contributing
 

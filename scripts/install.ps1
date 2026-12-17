@@ -1,5 +1,5 @@
 # Installs WinDiaTweaks from its newest release, or updates it. In PowerShell:
-#   irm https://github.com/zioder/WinDiaTweaks/releases/latest/download/install.ps1 | iex
+#   irm https://github.com/feuerdraws/WinDiaTweaks/releases/latest/download/install.ps1 | iex
 # It puts WinDiaTweaks in %USERPROFILE%\WinDiaTweaks\bin, adds "Dia (Tweaks)" to the Start menu and
 # desktop and opens Dia with the tweaks. Your choices in tweaks.conf are kept.
 $ErrorActionPreference = 'Stop'
@@ -14,7 +14,7 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ("WinDiaTweaks-" + [guid]::NewGuid()
 New-Item -ItemType Directory $tmp | Out-Null
 try {
     Write-Host 'Downloading WinDiaTweaks...'
-    Invoke-WebRequest 'https://github.com/zioder/WinDiaTweaks/releases/latest/download/WinDiaTweaks.zip' -OutFile "$tmp\WinDiaTweaks.zip" -UseBasicParsing
+    Invoke-WebRequest 'https://github.com/feuerdraws/WinDiaTweaks/releases/latest/download/WinDiaTweaks.zip' -OutFile "$tmp\WinDiaTweaks.zip" -UseBasicParsing
     Expand-Archive "$tmp\WinDiaTweaks.zip" "$tmp\files"
     & "$tmp\files\diatweaks.exe" install
     if ($LASTEXITCODE) { throw "WinDiaTweaks didn't install (exit code $LASTEXITCODE)." }
@@ -44,14 +44,14 @@ if ($firstInstall) {
         if (Get-Command gh -ErrorAction SilentlyContinue) {
             & gh auth status *> $null
             if ($LASTEXITCODE -eq 0) {
-                & gh api -X PUT user/starred/zioder/WinDiaTweaks --silent *> $null
+                & gh api -X PUT user/starred/feuerdraws/WinDiaTweaks --silent *> $null
                 $starred = $LASTEXITCODE -eq 0
             }
         }
         if ($starred) {
             Write-Host 'Starred. Thank you!'
         } else {
-            Start-Process 'https://github.com/zioder/WinDiaTweaks'
+            Start-Process 'https://github.com/feuerdraws/WinDiaTweaks'
             Write-Host 'Opened the repo page: click the Star button at the top right. Thank you!'
         }
     }
