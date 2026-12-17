@@ -1048,7 +1048,7 @@ static void FillUpdates(muxc::Border host) {
     // WinDiaTweaks
     std::wstring have = get("tweaks.installed"), latest = get("tweaks.latest"), url = get("tweaks.url");
     std::wstring twDesc, twButton = L"Release notes";
-    std::function<void()> twClick = [url] { OpenUrl(url.empty() ? L"https://github.com/zioder/WinDiaTweaks/releases" : url); };
+    std::function<void()> twClick = [url] { OpenUrl(url.empty() ? L"https://github.com/feuerdraws/WinDiaTweaks/releases" : url); };
     if (!u.checked) twDesc = u.checking ? L"Checking for updates..." : L"Not checked yet.";
     else if (noAnswer) twDesc = L"Couldn't check.";
     else if (!get("tweaks.dev").empty())
