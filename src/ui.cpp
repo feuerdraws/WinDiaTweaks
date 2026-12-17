@@ -6043,6 +6043,8 @@ struct DownloadToast {
     int evStart = 0, evFinish = 0;  // (changes of the ring seen between two ticks)
     bool autoOpen = false, popHover = false;  // (the pop-up was opened by us after a download; the pointer has been on it)
     int styleLogs = 0;
+    ULONGLONG animSampleUntil = 0, animNextAt = 0;  // (diagnostic: where Dia's fly animation goes, sampled while it plays)
+    winrt::weak_ref<muxc::Primitives::Popup> animPopup;
 };
 static thread_local DownloadToast t_toast;
 static const double kToastGap = 10, kToastPad = 8, kToastHiExtra = 8, kPopupStay = 1500;
@@ -6311,6 +6313,54 @@ static void UpdateDownloadsAutoClose(const mux::FrameworkElement& el, const mux:
 }
 
 static bool SidebarClosedFor(const mux::XamlRoot& root);
+static void LogDownloadsTree(const mux::XamlRoot& root, const mux::FrameworkElement& have, const mux::DependencyObject& footer);
+
+// (diagnostic) For two seconds after Dia's full-window animation pop-up opens: where the real Downloads button is
+// (and its landing highlight), and what the animation's canvas holds, to see why the file sometimes flies to the top left.
+static void SampleFlyAnimation(const mux::FrameworkElement& el) {
+    auto& t = t_toast;
+    ULONGLONG now = GetTickCount64();
+    if (!t.animSampleUntil || now > t.animSampleUntil || now < t.animNextAt) return;
+    t.animNextAt = now + 200;
+    static thread_local int budget = 200;
+    if (budget-- <= 0) return;
+    auto at = [](const mux::UIElement& u, double& x, double& y) {
+        try {
+            auto pt = u.TransformToVisual(nullptr).TransformPoint({0, 0});
+            x = pt.X, y = pt.Y;
+        } catch (...) {
+            x = y = -99999;
+        }
+    };
+    double bx = 0, by = 0, lx = 0, ly = 0;
+    at(el, bx, by);
+    auto hl = FindByName(el, L"LandingHighlight");
+    if (hl) at(hl, lx, ly);
+    std::string kids;
+    if (auto p = t.animPopup.get()) {
+        auto cv = p.Child().try_as<muxc::Canvas>();
+        char b[200];
+        snprintf(b, sizeof b, "open=%d", (int)p.IsOpen());
+        kids = b;
+        if (cv) {
+            int n = (int)cv.Children().Size();
+            snprintf(b, sizeof b, " children=%d", n);
+            kids += b;
+            for (int i = 0; i < n && i < 4; i++) {
+                auto c = cv.Children().GetAt(i).try_as<mux::FrameworkElement>();
+                if (!c) continue;
+                double cx = 0, cy = 0;
+                at(c, cx, cy);
+                snprintf(b, sizeof b, " [%s '%s' at %.0f,%.0f %.0fx%.0f op %.2f]", winrt::to_string(winrt::get_class_name(c)).c_str(),
+                         winrt::to_string(c.Name()).c_str(), cx, cy, c.ActualWidth(), c.ActualHeight(), c.Opacity());
+                kids += b;
+            }
+        }
+    }
+    Log("downloads: anim: button at %.0f,%.0f %.0fx%.0f loaded=%d dock=%d boxPopupOpen=%d; landing highlight %s at %.0f,%.0f op %.2f; popup %s", bx, by,
+        el.ActualWidth(), el.ActualHeight(), (int)el.IsLoaded(), (int)t.dock, (int)(t.popup && t.popup.IsOpen()), hl ? "found" : "missing", lx, ly,
+        hl ? hl.Opacity() : 0.0, kids.c_str());
+}
 
 static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::XamlRoot& root) {
     auto& t = t_toast;
@@ -6374,9 +6424,13 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
         for (auto const& p : muxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(root)) {
             if (p == t.popup) continue;
             now_.insert(winrt::get_abi(p));
-            if (!seen.count(winrt::get_abi(p)) && logs++ < 40) {
+            if (!seen.count(winrt::get_abi(p)) && logs++ < 400) {
                 auto ch = p.Child();
                 auto fe = ch.try_as<mux::FrameworkElement>();
+                if (ch.try_as<muxc::Canvas>() && fe && fe.Name().empty()) {  // (Dia's fly animation)
+                    t.animSampleUntil = now + 2500, t.animNextAt = 0, t.animPopup = winrt::make_weak(p);
+                    LogDownloadsTree(root, el, nullptr);
+                }
                 Log("toast: a pop-up opened: %ls '%ls' %.0fx%.0f (sidebar %s, flyoutOpen %d, ring %d)", ch ? winrt::get_class_name(ch).c_str() : L"?",
                     fe ? fe.Name().c_str() : L"", fe ? fe.ActualWidth() : 0.0, fe ? fe.ActualHeight() : 0.0, closed ? "closed" : "showing", (int)t.flyoutOpen,
                     (int)active);
@@ -6384,20 +6438,27 @@ static void UpdateDownloadReveal(const mux::FrameworkElement& el, const mux::Xam
         }
         seen = now_;
     }
+    SampleFlyAnimation(el);
     bool diaOpen = t.diaOpened;
     t.diaOpened = false;
-    if (diaOpen && t.lastOpenAt && GetTickCount64() < t.lastOpenAt + 20000) {
-        // Dia shows its pop-up again some seconds after a big download (once it has checked the file), when we
-        // already showed it at the end of the progress: close it right away, and don't bring the box back.
-        diaOpen = false;
-        t.autoOpen = true, t.popHover = false, t.autoAt = 0;
-        Log("downloads: Dia's second pop-up for the same download: closing it");
-    }
-    // Dia floats the sidebar the moment it opens its pop-up, so the sidebar was closed a tick before.
+    // Dia floats the sidebar a moment before (or as) it opens its pop-up: a tick before it was closed, or it is floating.
     bool wasClosed = t.closedPrev;
     t.closedPrev = closed;
+    bool docked = diaOpen && !closed && SidebarDocked(root);
+    ULONGLONG sinceOurs = t.lastOpenAt ? GetTickCount64() - t.lastOpenAt : 0;
+    if (diaOpen && t.lastOpenAt && sinceOurs < 12000) {
+        // Dia shows its pop-up again some seconds after a big download (once it has checked the file; 5-9 s), when we
+        // already showed it at the end of the progress: close it right away, and don't bring the box back. Once only.
+        diaOpen = false;
+        t.lastOpenAt = 0;
+        t.autoOpen = true, t.popHover = false, t.autoAt = 0;
+        Log("downloads: Dia's second pop-up for the same download (%llu ms after ours): closing it", (unsigned long long)sinceOurs);
+    } else if (diaOpen) {
+        Log("downloads: Dia's pop-up at the end of a download: sidebar closed=%d closed a tick ago=%d docked=%d -> %s", (int)closed, (int)wasClosed, (int)docked,
+            docked ? "no box (docked)" : "box");
+    }
     bool boxMode = closed || (t.phase && !SidebarDocked(root));  // (the box stays while the sidebar flashes)
-    if (diaOpen && (closed || wasClosed)) started = false, finished = true, boxMode = true;
+    if (diaOpen && !docked) started = false, finished = true, boxMode = true;
     t.wasActive = active;
     try {
         UpdateDownloadsAutoClose(el, root);
@@ -6561,8 +6622,8 @@ static void ReturnDownloadsAll() {
 }
 
 // (diagnostic) Every toolbar and every Downloads button the window has, for when the tab on screen has none we can move.
-static void LogDownloadsTree(const mux::XamlRoot& root, const mux::FrameworkElement& have, const muxc::Grid& footer) {
-    static thread_local int budget = 40;
+static void LogDownloadsTree(const mux::XamlRoot& root, const mux::FrameworkElement& have, const mux::DependencyObject& footer) {
+    static thread_local int budget = 60;
     if (budget-- <= 0) return;
     auto rootOk = [&](const mux::FrameworkElement& fe) { return fe && fe.XamlRoot() == root; };
     for (auto h : FindNodes(L"NavigationBarContent")) {
@@ -6583,7 +6644,7 @@ static void LogDownloadsTree(const mux::XamlRoot& root, const mux::FrameworkElem
         auto parFe = par.try_as<mux::FrameworkElement>();
         Log("downloads: button %llu: live=%d sameWindow=%d shown=%d size=%.0fx%.0f ours=%d inFooter=%d inBox=%d parent=%ls '%ls'", (unsigned long long)h, (int)(bool)el,
             (int)rootOk(el), el ? (int)ShownOnScreen(el) : -1, el ? el.ActualWidth() : 0.0, el ? el.ActualHeight() : 0.0, (int)(el && have && el == have),
-            (int)(el && par == footer), (int)(el && InTheBox(el)), par ? winrt::get_class_name(par).c_str() : L"none", parFe ? parFe.Name().c_str() : L"");
+            (int)(el && par && footer && par == footer), (int)(el && InTheBox(el)), par ? winrt::get_class_name(par).c_str() : L"none", parFe ? parFe.Name().c_str() : L"");
     }
 }
 
@@ -6646,9 +6707,12 @@ static void UpdateDownloadsInSidebar() {
             static thread_local int budget = 250;
             char buf[300];
             bool inFooter = have && muxm::VisualTreeHelper::GetParent(have) == footer;
-            snprintf(buf, sizeof buf, "have=%d inFooter=%d inBox=%d dock=%d popupOpen=%d closed=%d bars=%d shown=%d withButton=%d mine=%s",
+            int nHosts = 0;
+            for (auto h : FindNodes(L"DownloadsHost"))
+                if (auto el = Obj<mux::FrameworkElement>(h); el && el.XamlRoot() == root) nHosts++;
+            snprintf(buf, sizeof buf, "have=%d inFooter=%d inBox=%d dock=%d popupOpen=%d closed=%d bars=%d shown=%d withButton=%d buttons=%d mine=%s",
                      (int)(bool)have, (int)inFooter, (int)t_dlInBox, (int)t_toast.dock, (int)(t_toast.popup && t_toast.popup.IsOpen()),
-                     (int)SidebarClosedFor(root), nBars, nShown, nWithButton, !mine ? "none" : mine == have ? "same" : "other");
+                     (int)SidebarClosedFor(root), nBars, nShown, nWithButton, nHosts, !mine ? "none" : mine == have ? "same" : "other");
             if (budget > 0 && last != buf) {
                 last = buf;
                 budget--;
