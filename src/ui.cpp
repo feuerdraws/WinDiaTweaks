@@ -5412,6 +5412,19 @@ struct DownloadsMoved {
 };
 static thread_local DownloadsMoved t_dl;
 static thread_local bool t_dlHas = false;
+// The panel (the sidebar's footer) the button was appended to: asked directly when taking the button out, since
+// GetParent says nothing for an element whose pop-up is closed at the moment.
+static thread_local winrt::weak_ref<muxc::Panel> t_dlHolder;
+// Buttons of earlier tabs that could not be put back into their toolbar (retried each tick: a tab whose toolbar has
+// no button leaves Dia's "file flies to the Downloads button" animation with nothing to land on).
+struct DownloadsStranded {
+    winrt::weak_ref<mux::FrameworkElement> el;
+    winrt::weak_ref<muxc::Panel> from;
+    uint32_t index = 0;
+    int tries = 0;
+};
+static thread_local std::vector<DownloadsStranded> t_dlStranded;
+static void DetachDownloads(const mux::FrameworkElement& el);
 static thread_local bool t_dlInBox = false;  // (the real button sits in the focus-mode box, see downloadsFlyIn)
 // The footer row (the profile switcher's host) made taller for the button's margins; Dia's height to put back.
 struct DownloadsFooter {
@@ -5443,30 +5456,89 @@ static void ReturnDownloads() {
     t_dlInBox = false;
     auto el = t_dl.el.get();
     if (!el) return;
-    try {
-        auto cur = muxm::VisualTreeHelper::GetParent(el).try_as<muxc::Panel>();
-        uint32_t i;
-        if (cur && cur.Children().IndexOf(el, i)) cur.Children().RemoveAt(i);
+    // Every step on its own: a failing one must not leave the button out of its toolbar (the tab would have nothing
+    // for Dia's download animation to land on, and the file would fly to the top left corner).
+    auto step = [](const char* what, auto&& f) {
+        try {
+            f();
+        } catch (winrt::hresult_error const& e) {
+            Log("downloads: giving the button back: %s failed (%08x %ls)", what, (unsigned)e.code().value, e.message().c_str());
+        } catch (...) {
+            Log("downloads: giving the button back: %s failed", what);
+        }
+    };
+    step("taking it out of the sidebar", [&] { DetachDownloads(el); });
+    step("margins and alignment", [&] {
         el.Margin(t_dl.margin);
         el.HorizontalAlignment(t_dl.halign);
         el.VerticalAlignment(t_dl.valign);
+    });
+    step("grid cell", [&] {
         muxc::Grid::SetRow(el, t_dl.row);
         muxc::Grid::SetRowSpan(el, t_dl.rowSpan);
         muxc::Grid::SetColumn(el, t_dl.col);
         muxc::Grid::SetColumnSpan(el, t_dl.colSpan);
+    });
+    step("brushes", [&] {
         for (auto& k : t_dl.keys)
             if (el.Resources().HasKey(winrt::box_value(k))) el.Resources().Remove(winrt::box_value(k));
         t_dl.keys.clear();
+    });
+    step("history pop-up placement", [&] {
         if (t_dl.flyoutConstrain >= 0)
             if (auto f = DownloadsFlyout(el)) {
                 f.ShouldConstrainToRootBounds(t_dl.flyoutConstrain != 0);
                 if (t_dl.flyoutPlacement >= 0) f.Placement((muxc::Primitives::FlyoutPlacementMode)t_dl.flyoutPlacement);
             }
+    });
+    step("theme and opacity", [&] {
         el.ClearValue(mux::FrameworkElement::RequestedThemeProperty());
         el.Opacity(1);
-        if (auto from = t_dl.from.get()) from.Children().InsertAt((std::min)(t_dl.index, from.Children().Size()), el);
+    });
+    auto from = t_dl.from.get();
+    bool back = false;
+    step("putting it into its toolbar", [&] {
+        if (!from) return;
+        uint32_t i;
+        if (!from.Children().IndexOf(el, i)) from.Children().InsertAt((std::min)(t_dl.index, from.Children().Size()), el);
+        back = from.Children().IndexOf(el, i);
+    });
+    if (back) {
         Log("downloads: button back in the toolbar");
-    } catch (...) {
+    } else if (from) {
+        Log("downloads: the button did not go back into its toolbar: will try again");
+        if (t_dlStranded.size() < 16) t_dlStranded.push_back({winrt::make_weak(el), t_dl.from, t_dl.index, 0});
+    } else {
+        Log("downloads: the button's toolbar is gone");
+    }
+}
+
+// Buttons that did not make it back into their toolbar are put there as soon as they can be.
+static void HealStrandedDownloads() {
+    for (size_t k = 0; k < t_dlStranded.size();) {
+        auto& s = t_dlStranded[k];
+        auto el = s.el.get();
+        auto from = s.from.get();
+        bool done = !el || !from || ++s.tries > 40;
+        if (!done) {
+            try {
+                uint32_t i;
+                if (from.Children().IndexOf(el, i)) {
+                    done = true;
+                } else if (!t_dlHas || t_dl.el.get() != el) {  // (not the one in use now)
+                    DetachDownloads(el);
+                    from.Children().InsertAt((std::min)(s.index, from.Children().Size()), el);
+                    el.Opacity(1);
+                    Log("downloads: a previous tab's button is back in its toolbar (try %d)", s.tries);
+                    done = true;
+                }
+            } catch (winrt::hresult_error const& e) {
+                if (s.tries == 1 || s.tries % 10 == 0) Log("downloads: putting a previous tab's button back failed (%08x %ls)", (unsigned)e.code().value, e.message().c_str());
+            } catch (...) {
+            }
+        }
+        if (done) t_dlStranded.erase(t_dlStranded.begin() + k);
+        else k++;
     }
 }
 
@@ -6564,6 +6636,7 @@ static void DetachDownloads(const mux::FrameworkElement& el) {
     }
     uint32_t i;
     if (t_toast.inner && t_toast.inner.Children().IndexOf(el, i)) t_toast.inner.Children().RemoveAt(i);
+    if (auto h = t_dlHolder.get(); h && h.Children().IndexOf(el, i)) h.Children().RemoveAt(i);
 }
 
 static bool InTheBox(const mux::FrameworkElement& el) {
@@ -6633,6 +6706,7 @@ static void UndockDownloads(const mux::FrameworkElement& have, const muxc::Grid&
     muxc::Grid::SetColumn(have, muxc::Grid::GetColumn(switcher));
     muxc::Grid::SetColumnSpan(have, muxc::Grid::GetColumnSpan(switcher));
     footer.Children().Append(have);
+    t_dlHolder = winrt::make_weak(muxc::Panel(footer));
     Log("downloads: the real button is back in the sidebar");
 }
 
@@ -6698,6 +6772,7 @@ static void UpdateDownloadsInSidebar() {
         if (!footer) return;
         auto root = footer.XamlRoot();
         NoteFlyAnimation(root, t_dlHas ? t_dl.el.get() : nullptr);
+        HealStrandedDownloads();
         // The toolbar on screen (the first, in split view) and its button.
         mux::FrameworkElement mine{nullptr};
         int nBars = 0, nShown = 0, nWithButton = 0;
@@ -6712,6 +6787,9 @@ static void UpdateDownloadsInSidebar() {
             if (shown && dl && !mine) mine = dl;
         }
         auto have = t_dlHas ? t_dl.el.get() : nullptr;
+        if (t_toast.flyStart)  // (Dia's animation lands on the button of the tab on screen: is it the one we hold?)
+            Log("downloads: the animation started with %d toolbar(s) on screen, %d with a button of its own; the button on screen is %s", nShown, nWithButton,
+                !have ? "none of ours" : (mine && mine != have) ? "another tab's" : "this tab's");
         if (have && (muxm::VisualTreeHelper::GetParent(have) != footer)) {
             bool inBox = t_dlInBox && InTheBox(have);
             if (!inBox) {  // (Dia took it back)
@@ -6817,6 +6895,7 @@ static void UpdateDownloadsInSidebar() {
         muxc::Grid::SetColumn(mine, muxc::Grid::GetColumn(switcher));
         muxc::Grid::SetColumnSpan(mine, muxc::Grid::GetColumnSpan(switcher));
         footer.Children().Append(mine);
+        t_dlHolder = winrt::make_weak(muxc::Panel(footer));
         Log("downloads: button moved to the sidebar");
     } catch (winrt::hresult_error const& e) {
         Log("downloads: move failed (%08x)", (unsigned)e.code().value);
