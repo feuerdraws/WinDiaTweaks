@@ -5397,6 +5397,22 @@ static thread_local std::vector<winrt::weak_ref<muxc::FlyoutPresenter>> t_hidden
 static thread_local bool t_cardPending = false;
 static thread_local winrt::event_token t_cardToken{};
 
+// Hides the card without touching its layout: collapsing the presenter froze Dia 1.12, which seems to wait on
+// the card's layout. It's transparent, clipped to nothing and click-through instead.
+static void HideCardPresenter(const muxc::FlyoutPresenter& fp) {
+    fp.Opacity(0.0);
+    fp.IsHitTestVisible(false);
+    muxm::RectangleGeometry none;
+    none.Rect(winrt::Windows::Foundation::Rect{0, 0, 0, 0});
+    fp.Clip(none);
+}
+
+static void ShowCardPresenter(const muxc::FlyoutPresenter& fp) {
+    fp.Opacity(1.0);
+    fp.IsHitTestVisible(true);
+    fp.Clip(nullptr);
+}
+
 static void HideHoverCard(const mux::FrameworkElement& row) {
     auto panel = muxm::VisualTreeHelper::GetParent(row);
     if (!panel) return;
@@ -5411,11 +5427,19 @@ static void HideHoverCard(const mux::FrameworkElement& row) {
     for (int i = 0; p && i < 20; i++, p = muxm::VisualTreeHelper::GetParent(p)) {
         auto fp = p.try_as<muxc::FlyoutPresenter>();
         if (!fp) continue;
-        if (fp.Visibility() != mux::Visibility::Collapsed) {
-            fp.Visibility(mux::Visibility::Collapsed);
-            t_hiddenCards.push_back(winrt::make_weak(fp));
-            static int n = 0;
-            if (n++ < 5) Log("hid tab hover card");
+        bool known = false;
+        for (auto& w : t_hiddenCards)
+            if (auto k = w.get(); k && k == fp) {
+                known = true;
+                break;
+            }
+        if (!known || fp.Opacity() != 0.0) {  // (Dia's own fade-in can bring it back: hide it again)
+            HideCardPresenter(fp);
+            if (!known) {
+                t_hiddenCards.push_back(winrt::make_weak(fp));
+                static int n = 0;
+                if (n++ < 5) Log("hid tab hover card");
+            }
         }
         return;
     }
@@ -5424,10 +5448,13 @@ static void HideHoverCard(const mux::FrameworkElement& row) {
 static void UpdateHoverCards() {
     if (!Engine_TweakOn(L"hideTabHoverCard")) {
         for (auto& w : t_hiddenCards)
-            if (auto fp = w.get()) fp.Visibility(mux::Visibility::Visible);
+            if (auto fp = w.get()) ShowCardPresenter(fp);
         t_hiddenCards.clear();
         return;
     }
+    t_hiddenCards.erase(std::remove_if(t_hiddenCards.begin(), t_hiddenCards.end(),
+                                       [](auto& w) { return !w.get(); }),
+                        t_hiddenCards.end());
     for (auto h : FindNodes(L"ActionsRow"))
         if (auto row = Obj<mux::FrameworkElement>(h)) HideHoverCard(row);
 }
