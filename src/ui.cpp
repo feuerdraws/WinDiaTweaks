@@ -663,6 +663,32 @@ static mux::FrameworkElement Row(const TweakInfo& t) {
     return row;
 }
 
+// A tweak with options of its own ("parent: key" in tweaks.conf): its row is the header of an expander and
+// the options are inside it, indented.
+static mux::FrameworkElement ExpanderRow(const TweakInfo& t, const std::vector<TweakInfo>& options) {
+    muxc::Expander ex;
+    ex.HorizontalAlignment(mux::HorizontalAlignment::Stretch);
+    ex.HorizontalContentAlignment(mux::HorizontalAlignment::Stretch);
+    ex.ExpandDirection(muxc::ExpandDirection::Down);
+    ex.IsExpanded(false);
+    ex.Padding({0, 0, 0, 0});
+    ex.BorderThickness({0, 0, 0, 0});
+    ex.CornerRadius({0, 0, 0, 0});
+    // Its own header and content backgrounds would show as a card inside the section's card: let it blend in.
+    muxm::SolidColorBrush clear(Rgba(0, 0, 0, 0));
+    ex.Background(clear);
+    for (auto key : {L"ExpanderHeaderBackground", L"ExpanderHeaderBackgroundPointerOver",
+                     L"ExpanderHeaderBackgroundPressed", L"ExpanderHeaderBorderBrush", L"ExpanderContentBackground",
+                     L"ExpanderContentBorderBrush"})
+        ex.Resources().Insert(box_value(key), clear);
+    ex.Header(Row(t));
+    muxc::StackPanel inner;
+    inner.Margin({28, 0, 0, 0});
+    for (auto& o : options) inner.Children().Append(Row(o));
+    ex.Content(inner);
+    return ex;
+}
+
 static mux::FrameworkElement Section(const std::wstring& name, const std::vector<mux::FrameworkElement>& rows) {
     muxc::StackPanel sec;
     muxc::Border head;
@@ -1202,11 +1228,16 @@ static mux::FrameworkElement BuildPage(NavHook& hook) {
 
     std::vector<std::wstring> order;
     std::map<std::wstring, std::vector<mux::FrameworkElement>> sections;
+    std::map<std::wstring, std::vector<TweakInfo>> options;  // tweak -> its options ("parent:"), shown in its expander
+    for (auto& t : Engine_Tweaks())
+        if (!t.parent.empty()) options[t.parent].push_back(t);
     for (auto& t : Engine_Tweaks()) {
         if (t.key == L"preset" || t.key == L"checkForUpdates") continue;  // shown on top, under Preset / Updates
+        if (!t.parent.empty()) continue;                                  // inside its parent's expander
         std::wstring s = t.section.empty() ? L"Other" : t.section;
         if (!sections.count(s)) order.push_back(s);
-        sections[s].push_back(Row(t));
+        auto it = options.find(t.key);
+        sections[s].push_back(it == options.end() ? Row(t) : ExpanderRow(t, it->second));
     }
     for (auto& s : order) stack.Children().Append(Section(s, sections[s]));
 
@@ -5392,7 +5423,11 @@ static void UpdateDownloadsPopup() {
 
 // --- Hide tab hover card: the card (title, site, pin/bookmark/... buttons) Dia shows when the pointer
 // rests on a tab or pinned tab. It's a flyout whose content holds TitleText, SubtitleText and
-// ActionsRow; its FlyoutPresenter is collapsed, so nothing is drawn and nothing can be clicked.
+// ActionsRow; its FlyoutPresenter is made invisible and click-through, so nothing is drawn and
+// nothing can be clicked. The same flyout also shows a folder's card (the tabs inside the folder,
+// to search them without opening it: ColumnsScrollViewer and Rows), swapping its content. Folder
+// cards stay unless "Also hide folder hover cards" is on, so the presenter is hidden or shown
+// according to what it holds right now.
 static thread_local std::vector<winrt::weak_ref<muxc::FlyoutPresenter>> t_hiddenCards;
 static thread_local bool t_cardPending = false;
 static thread_local winrt::event_token t_cardToken{};
@@ -5413,40 +5448,61 @@ static void ShowCardPresenter(const muxc::FlyoutPresenter& fp) {
     fp.Clip(nullptr);
 }
 
-static void HideHoverCard(const mux::FrameworkElement& row) {
-    auto panel = muxm::VisualTreeHelper::GetParent(row);
-    if (!panel) return;
-    auto has = [&](const wchar_t* name) {
-        return FindVisual(panel, [name](const mux::DependencyObject& d) {
-                   auto fe = d.try_as<mux::FrameworkElement>();
-                   return fe && fe.Name() == name;
-               }) != nullptr;
-    };
-    if (!has(L"TitleText") || !has(L"SubtitleText")) return;
-    mux::DependencyObject p = panel;
-    for (int i = 0; p && i < 20; i++, p = muxm::VisualTreeHelper::GetParent(p)) {
-        auto fp = p.try_as<muxc::FlyoutPresenter>();
-        if (!fp) continue;
-        bool known = false;
-        for (auto& w : t_hiddenCards)
-            if (auto k = w.get(); k && k == fp) {
-                known = true;
-                break;
-            }
+static bool HasNamed(const mux::DependencyObject& root, const wchar_t* name) {
+    return FindVisual(root, [name](const mux::DependencyObject& d) {
+               auto fe = d.try_as<mux::FrameworkElement>();
+               return fe && fe.Name() == name;
+           }) != nullptr;
+}
+
+// The flyout presenter a card's part (its ActionsRow or ColumnsScrollViewer) sits in.
+static muxc::FlyoutPresenter PresenterOf(const mux::DependencyObject& part) {
+    mux::DependencyObject p = part;
+    for (int i = 0; p && i < 30; i++, p = muxm::VisualTreeHelper::GetParent(p))
+        if (auto fp = p.try_as<muxc::FlyoutPresenter>()) return fp;
+    return nullptr;
+}
+
+// A tab card (tabCard) or a folder card is showing in its presenter: hide the presenter, or bring it
+// back when it was hidden for the other kind of card.
+static void ApplyHoverCard(const mux::FrameworkElement& part, bool hide, bool tabCard) {
+    if (tabCard) {  // (its row sits next to the title and the site: leave any other ActionsRow alone)
+        auto panel = muxm::VisualTreeHelper::GetParent(part);
+        if (!panel || !HasNamed(panel, L"TitleText") || !HasNamed(panel, L"SubtitleText")) return;
+    }
+    auto fp = PresenterOf(part);
+    if (!fp) return;
+    if (!tabCard && !(HasNamed(fp, L"Rows") && HasNamed(fp, L"TitleText"))) return;
+    bool known = false;
+    for (auto& w : t_hiddenCards)
+        if (auto k = w.get(); k && k == fp) {
+            known = true;
+            break;
+        }
+    if (hide) {
         if (!known || fp.Opacity() != 0.0) {  // (Dia's own fade-in can bring it back: hide it again)
             HideCardPresenter(fp);
             if (!known) {
                 t_hiddenCards.push_back(winrt::make_weak(fp));
                 static int n = 0;
-                if (n++ < 5) Log("hid tab hover card");
+                if (n++ < 5) Log("hid %s hover card", tabCard ? "tab" : "folder");
             }
         }
-        return;
+    } else if (known) {  // it was hidden for a tab card and now holds a folder's: show it
+        ShowCardPresenter(fp);
+        t_hiddenCards.erase(std::remove_if(t_hiddenCards.begin(), t_hiddenCards.end(),
+                                           [&](auto& w) {
+                                               auto k = w.get();
+                                               return !k || k == fp;
+                                           }),
+                            t_hiddenCards.end());
     }
 }
 
 static void UpdateHoverCards() {
-    if (!Engine_TweakOn(L"hideTabHoverCard")) {
+    bool tabs = Engine_TweakOn(L"hideTabHoverCard");
+    bool folders = tabs && Engine_TweakOn(L"hideFolderHoverCard");  // (an option of the tab one)
+    if (!tabs) {
         for (auto& w : t_hiddenCards)
             if (auto fp = w.get()) ShowCardPresenter(fp);
         t_hiddenCards.clear();
@@ -5456,7 +5512,9 @@ static void UpdateHoverCards() {
                                        [](auto& w) { return !w.get(); }),
                         t_hiddenCards.end());
     for (auto h : FindNodes(L"ActionsRow"))
-        if (auto row = Obj<mux::FrameworkElement>(h)) HideHoverCard(row);
+        if (auto part = Obj<mux::FrameworkElement>(h)) ApplyHoverCard(part, true, true);
+    for (auto h : FindNodes(L"ColumnsScrollViewer"))
+        if (auto part = Obj<mux::FrameworkElement>(h)) ApplyHoverCard(part, folders, false);
 }
 
 // Runs before the next frame, so the card never shows up even for one frame.
@@ -7221,7 +7279,7 @@ void Ui_ElementAdded(const std::wstring& name) {
         if (n++ < 40) Log("arc: %s added (%.0f)", N(name).c_str(), NowMs());
         ScheduleArcAdopt();
     }
-    if (name == L"ActionsRow") ScheduleHoverCards();
+    if (name == L"ActionsRow" || name == L"ColumnsScrollViewer") ScheduleHoverCards();
     if (name == L"DialogOTPCountdownRoot") ScheduleCreateProfileEmoji();  // (a dialog: maybe Create Profile)
     if (name == L"ColorSwatchStack" && Engine_TweakOn(L"profileEmoji"))  // Settings > Profiles: the Emoji row with the rest
         if (auto q = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread())

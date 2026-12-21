@@ -49,6 +49,7 @@ At the top of **Patches**, **Preset** sets everything at once:
 | **Sidebar & tab bar** | |
 | Hide pinned tab border | Removes the colored border around the selected pinned tab |
 | Hide tab hover card ✨ | Stops the card with the page title, site and buttons from popping up when you hover a tab or pinned tab |
+| &nbsp;&nbsp;↳ Also hide folder hover cards ✨ | An option inside Hide tab hover card: also stops the card that lists a folder's tabs. Off by default and in no preset, so folders keep it (as in Arc) |
 | Profile Emojis | An emoji for each profile in place of its dot in the profile switcher, and at the top of the sidebar. Choose them in Settings › Profiles, when creating a profile, or by right-clicking a profile's dot |
 | Don't pop up downloads | Stops the downloads list from opening by itself for each download |
 | Translucent sidebar | Lets the page show through the sidebar when it floats over the page |

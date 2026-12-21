@@ -15,6 +15,7 @@ struct TweakInfo {
     std::vector<std::pair<std::wstring, std::wstring>> choices;  // value -> label
     bool enabled = false;
     bool noSwitch = false;  // "switch: none": its drop-down only (an option of another tweak)
+    std::wstring parent;    // "parent: key": shown inside that tweak's row, in an expander (an option with its own switch)
     bool restart = false;   // "restart: yes": takes effect when Dia next opens (Settings offers to reopen it)
 };
 
