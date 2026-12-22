@@ -8796,21 +8796,37 @@ static void FindCaptions() {
     }
 }
 
-// Show or hide one window's buttons; `animate` fades them along with the toolbar slide.
+// Show or hide one window's buttons; `animate` slides them up and down along with the toolbar.
 static void SetCaptionHidden(CaptionState& c, bool hide, bool animate) {
     auto fe = c.grid.get();
     if (!fe || c.hidden == hide) return;
     c.hidden = hide;
     try {
         auto visual = winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(fe);
+        winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::SetIsTranslationEnabled(fe, true);
+        float away = -(float)(fe.ActualHeight() > 1 ? fe.ActualHeight() : 40);
         if (animate) {
             auto comp = visual.Compositor();
-            auto fade = comp.CreateScalarKeyFrameAnimation();
-            fade.InsertKeyFrame(1.0f, hide ? 0.0f : 1.0f,
-                                comp.CreateCubicBezierEasingFunction({0.2f, 0.0f}, {0.0f, 1.0f}));
-            fade.Duration(std::chrono::milliseconds(hide ? 140 : 200));
-            visual.StartAnimation(L"Opacity", fade);
+            auto slide = comp.CreateScalarKeyFrameAnimation();
+            slide.InsertKeyFrame(1.0f, hide ? away : 0.0f,
+                                 comp.CreateCubicBezierEasingFunction({0.215f, 0.61f}, {0.355f, 1.0f}));
+            slide.Duration(std::chrono::milliseconds(200));
+            if (hide) {
+                // Stay visible for the whole slide, then go.
+                auto gone = comp.CreateScalarKeyFrameAnimation();
+                auto linear = comp.CreateLinearEasingFunction();
+                gone.InsertKeyFrame(0.99f, 1.0f, linear);
+                gone.InsertKeyFrame(1.0f, 0.0f, linear);
+                gone.Duration(std::chrono::milliseconds(200));
+                visual.StartAnimation(L"Opacity", gone);
+            } else {
+                visual.StopAnimation(L"Opacity");
+                visual.Opacity(1.0f);
+            }
+            visual.StartAnimation(L"Translation.Y", slide);
         } else {
+            visual.StopAnimation(L"Translation.Y");
+            visual.Properties().InsertVector3(L"Translation", {0.0f, 0.0f, 0.0f});
             visual.StopAnimation(L"Opacity");
             visual.Opacity(hide ? 0.0f : 1.0f);
         }
@@ -9002,6 +9018,7 @@ struct BarAnim {
     double start = 0;
     bool animating = false, managed = false;
     bool gpu = false;  // this slide moves the page on the compositor (Dia's start page, see below)
+    bool fit = true;   // once settled, resize the page to the window (off while the toolbar is only out for a moment)
     bool overlay = false;  // "Over the page": the page stays put, only the toolbar slides (see below)
     // Over the page: the toolbar and its containers up to the group, raised above their siblings (Dia's
     // start page is XAML laid after it), with the z-index each had.
@@ -9075,8 +9092,8 @@ static double BarHeight(BarAnim& a) {
     return h > 1 ? h : 40;
 }
 
-// settled: fit the page to the window. Otherwise keep the page at its full (hidden-toolbar) height so
-// moving it doesn't resize it.
+// settled and fit: fit the page to the window. Otherwise keep the page at its full (hidden-toolbar)
+// height so moving it doesn't resize it: a toolbar out on hover pushes the page's bottom off the window.
 static void ApplyOffset(BarAnim& a, double h, bool settled) {
     auto g = a.group.get();
     if (!g) return;
@@ -9094,7 +9111,7 @@ static void ApplyOffset(BarAnim& a, double h, bool settled) {
     double top = a.offset;
     // On Dia's start page the page keeps one height even when settled (it centers its content, so a
     // resize would make it jump); websites fit the window once the slide ends.
-    bool constantHeight = !settled || Ui_State(L"newTab");
+    bool constantHeight = !settled || !a.fit || Ui_State(L"newTab");
     double bottom = constantHeight ? -(h + top) : 0;
     mux::Thickness m{a.saved.Left, a.saved.Top + top, a.saved.Right, a.saved.Bottom + bottom};
     auto cur = g.Margin();
@@ -9239,6 +9256,9 @@ static void UpdateHiddenToolbar() {
         bool want = !hide || show || focused;
         double h = BarHeight(a);
         double target = want ? 0 : -h;
+        // Out for as long as the sidebar is open (or going back to Dia's layout): the page has to fit.
+        // Out on hover or while typing in it: the page is only moved down, not resized.
+        a.fit = !hide || (Engine_TweakOn(L"showToolbarWithSidebar") && Ui_State(L"sidebarOpen"));
         // Over the page or pushing it down (switching the option, or the tweak going off, which hands the
         // page back to Dia's layout): finish any slide where it was heading, then carry on the new way.
         bool overlay = hide && Engine_TweakOn(L"hideToolbar") && OverlayToolbar();
