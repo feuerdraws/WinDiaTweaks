@@ -1892,6 +1892,8 @@ static void CaptionHoverRestore() {
                 }
 }
 
+static bool OnStartPage(const mux::XamlRoot& root);  // (below, with the page clips)
+
 static void UpdateToolbarLook() {
     if (!ToolbarSidebar()) {
         CaptionHoverRestore();
@@ -1912,7 +1914,9 @@ static void UpdateToolbarLook() {
     t_stripTint = nullptr;
     if (Engine_TweakOn(L"hideToolbar") && Engine_TweakValue(L"hideToolbar") == L"overlay")
         for (auto h : FindNodes(L"SidebarFloatingTint"))
-            if (auto b = Obj<muxc::Border>(h); b && b.Background()) t_stripTint = b.Background();
+            // (not on the start page: clipping there uncovers a background that's already tinted)
+            if (auto b = Obj<muxc::Border>(h); b && b.Background() && b.XamlRoot() && !OnStartPage(b.XamlRoot()))
+                t_stripTint = b.Background();
     for (auto h : FindNodes(L"NavigationBarHost")) {
         auto host = Obj<mux::DependencyObject>(h);
         if (!host || !muxm::VisualTreeHelper::GetChildrenCount(host)) continue;
@@ -9418,6 +9422,21 @@ static bool NoPageWindow(HWND top) {
     return true;
 }
 
+// The start page's "Ask anything" card is on screen. It stays findable after a visit to a website, when
+// the page window can still count as visible.
+static bool StartCardShown(const mux::XamlRoot& root) {
+    for (auto h : FindNodes(L"CommandBarCard"))
+        if (auto fe = Obj<mux::FrameworkElement>(h);
+            fe && fe.XamlRoot() == root && fe.ActualWidth() >= 1 && ShownOnScreen(fe))
+            return true;
+    return false;
+}
+
+static bool OnStartPage(const mux::XamlRoot& root) {
+    HWND win = TopWindowFor(root);
+    return win && (Ui_State(L"newTab") || StartCardShown(root) || NoPageWindow(win));
+}
+
 static void UpdateStartPageClips() {
     using winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview;
     for (auto& w : t_xamlClips)
@@ -9428,8 +9447,7 @@ static void UpdateStartPageClips() {
         auto g = a.group.get();
         auto bar = a.bar.get();
         if (!g || !bar || !g.XamlRoot()) continue;
-        HWND win = TopWindowFor(g.XamlRoot());
-        if (!win || (!Ui_State(L"newTab") && !NoPageWindow(win))) continue;
+        if (!OnStartPage(g.XamlRoot())) continue;
         double h = BarHeight(a), shown = a.offset + h;
         if (shown < 0.5) continue;
         double cutY = g.TransformToVisual(nullptr).TransformPoint({0, 0}).Y + h + shown;  // (root coordinates)
