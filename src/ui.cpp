@@ -9404,17 +9404,32 @@ static void UnclipPage(HWND w) {
 // the layers behind the toolbar instead, with the same rounded corners under it.
 static thread_local std::vector<winrt::weak_ref<mux::UIElement>> t_xamlClips;
 
+// No web page on screen in this window: what's under the toolbar is XAML. (Dia 1.12's start page has none
+// of what the newTab state looks for.)
+static bool NoPageWindow(HWND top) {
+    UINT dpi = GetDpiForWindow(top);
+    for (HWND w = FindWindowExW(top, nullptr, L"Chrome_WidgetWin_1", nullptr); w;
+         w = FindWindowExW(top, w, L"Chrome_WidgetWin_1", nullptr)) {
+        RECT r;
+        if (IsWindowVisible(w) && !t_tidyMasked.count(w) && GetWindowRect(w, &r) &&
+            r.right - r.left >= MulDiv(400, dpi, 96) && r.bottom - r.top >= MulDiv(300, dpi, 96))
+            return false;
+    }
+    return true;
+}
+
 static void UpdateStartPageClips() {
     using winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview;
     for (auto& w : t_xamlClips)
         if (auto el = w.get()) ElementCompositionPreview::GetElementVisual(el).Clip(nullptr);
     t_xamlClips.clear();
-    if (!Ui_State(L"newTab")) return;
     for (auto& [hnd, a] : t_bars) {
         if (!a.managed || !a.overlay) continue;
         auto g = a.group.get();
         auto bar = a.bar.get();
         if (!g || !bar || !g.XamlRoot()) continue;
+        HWND win = TopWindowFor(g.XamlRoot());
+        if (!win || (!Ui_State(L"newTab") && !NoPageWindow(win))) continue;
         double h = BarHeight(a), shown = a.offset + h;
         if (shown < 0.5) continue;
         double cutY = g.TransformToVisual(nullptr).TransformPoint({0, 0}).Y + h + shown;  // (root coordinates)
