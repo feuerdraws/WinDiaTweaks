@@ -464,6 +464,14 @@ struct BoundToggle {
     winrt::weak_ref<muxc::ToggleSwitch> sw;
 };
 static thread_local std::vector<BoundToggle> t_toggles;
+// The "Reveal toolbar on hover" expander: open for "Push page down", closed for "Over the page".
+struct BoundReveal {
+    winrt::weak_ref<muxc::Expander> ex;
+    bool overlay;  // the choice it was last set for, so opening or closing it by hand sticks
+};
+static thread_local std::vector<BoundReveal> t_reveals;
+static void SyncToggles();
+static bool TransparentLocked();  // (below, with the toolbar's color)
 // Drop-downs that are the tweak's switch: their "off" choice turns the tweak off.
 struct BoundChoice {
     std::wstring key;
@@ -500,6 +508,25 @@ static int ChoiceIndex(const std::wstring& key) {
             if (t.choices[i].first == want) return (int)i;
     }
     return 0;
+}
+
+// Grey out (or restore) the icon and text of the row a switch sits in: switch > controls > row.
+static void DimRow(const muxc::ToggleSwitch& sw, bool dim) {
+    auto controls = sw.Parent().try_as<mux::FrameworkElement>();
+    auto row = controls ? controls.Parent().try_as<muxc::Grid>() : nullptr;
+    if (!row || row.Children().Size() < 2) return;
+    auto grey = BrushRes(L"TextFillColorDisabledBrush", Rgba(0xff, 0xff, 0xff, 0x5d));
+    if (auto icon = row.Children().GetAt(0).try_as<muxc::FontIcon>()) {
+        if (dim) icon.Foreground(grey);
+        else icon.ClearValue(muxc::IconElement::ForegroundProperty());
+    }
+    auto text = row.Children().GetAt(1).try_as<muxc::StackPanel>();
+    for (uint32_t i = 0; text && i < text.Children().Size() && i < 2; i++)
+        if (auto block = text.Children().GetAt(i).try_as<muxc::TextBlock>()) {
+            if (dim) block.Foreground(grey);
+            else if (i) block.Foreground(BrushRes(L"TextFillColorSecondaryBrush", Rgba(0xc5, 0xc5, 0xc5)));
+            else block.ClearValue(muxc::TextBlock::ForegroundProperty());
+        }
 }
 
 static mux::FrameworkElement Row(const TweakInfo& t) {
@@ -597,6 +624,7 @@ static mux::FrameworkElement Row(const TweakInfo& t) {
             if (choiceSwitch && v == L"off") Engine_SetTweak(key, false, nullptr);
             else Engine_SetTweak(key, choiceSwitch || keepOn || Engine_TweakOn(key), &v);
             SyncRestartButtons();
+            if (key == L"hideToolbar") SyncToggles();
         });
         if (choiceSwitch) {
             box.IsEnabled(!Engine_SafeMode());
@@ -649,17 +677,20 @@ static mux::FrameworkElement Row(const TweakInfo& t) {
     sw.OffContent(box_value(L"Off"));
     winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetAutomationId(sw, L"patch_" + key);
     winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(sw, t.title.empty() ? key : t.title);
-    sw.IsOn(t.enabled && !Engine_SafeMode());
-    sw.IsEnabled(!Engine_SafeMode());
+    bool locked = key == L"toolbarColor" && TransparentLocked();
+    sw.IsOn((t.enabled || locked) && !Engine_SafeMode());
+    sw.IsEnabled(!Engine_SafeMode() && !locked);
     sw.Toggled([key](wf::IInspectable const& s, auto&&) {
         if (t_syncing) return;
         Engine_SetTweak(key, s.as<muxc::ToggleSwitch>().IsOn(), nullptr);
         SyncRestartButtons();
+        if (key == L"hideToolbar") SyncToggles();
     });
     t_toggles.push_back({key, winrt::make_weak(sw)});
     controls.Children().Append(sw);
     muxc::Grid::SetColumn(controls, 2);
     row.Children().Append(controls);
+    if (locked) DimRow(sw, true);
     return row;
 }
 
@@ -681,11 +712,25 @@ static mux::FrameworkElement ExpanderRow(const TweakInfo& t, const std::vector<T
                      L"ExpanderHeaderBackgroundPressed", L"ExpanderHeaderBorderBrush", L"ExpanderContentBackground",
                      L"ExpanderContentBorderBrush"})
         ex.Resources().Insert(box_value(key), clear);
-    ex.Header(Row(t));
+    // Line the header up with the plain rows (no extra left padding), and keep the arrow close to the switch.
+    ex.Resources().Insert(box_value(L"ExpanderHeaderPadding"), box_value(mux::Thickness{0, 0, 0, 0}));
+    ex.Resources().Insert(box_value(L"ExpanderChevronMargin"), box_value(mux::Thickness{2, 0, 8, 0}));
+    auto header = Row(t).as<muxc::Grid>();
+    header.Padding({12, 8, 0, 8});
+    ex.Header(header);
     muxc::StackPanel inner;
     inner.Margin({28, 0, 0, 0});
     for (auto& o : options) inner.Children().Append(Row(o));
-    ex.Content(inner);
+    if (t.key == L"hideToolbar") {
+        bool overlay = Engine_TweakValue(t.key) == L"overlay";
+        ex.IsExpanded(!overlay);
+        t_reveals.push_back({winrt::make_weak(ex), overlay});
+        muxc::Border shade;  // a touch darker than the row above, as if it were under it
+        shade.Background(muxm::SolidColorBrush(Rgba(0, 0, 0, 0x26)));
+        shade.Child(inner);
+        ex.Content(shade);
+    } else
+        ex.Content(inner);
     return ex;
 }
 
@@ -1268,9 +1313,11 @@ static void SyncToggles() {
     t_syncing = true;
     for (auto& b : t_toggles)
         if (auto sw = b.sw.get()) {
-            bool want = Engine_TweakOn(b.key);
+            bool locked = b.key == L"toolbarColor" && TransparentLocked();
+            bool want = (Engine_TweakOn(b.key) || locked) && !Engine_SafeMode();
             if (sw.IsOn() != want) sw.IsOn(want);
-            sw.IsEnabled(!Engine_SafeMode());
+            sw.IsEnabled(!Engine_SafeMode() && !locked);
+            if (b.key == L"toolbarColor") DimRow(sw, locked);
         }
     for (auto& c : t_choiceSwitches)
         if (auto box = c.box.get()) {
@@ -1280,6 +1327,11 @@ static void SyncToggles() {
         }
     if (auto box = t_presetBox.get())
         if (box.SelectedIndex() != PresetIndex()) box.SelectedIndex(PresetIndex());
+    for (auto& r : t_reveals)
+        if (auto ex = r.ex.get()) {
+            bool overlay = Engine_TweakValue(L"hideToolbar") == L"overlay";
+            if (overlay != r.overlay) r.overlay = overlay, ex.IsExpanded(!overlay);
+        }
     SyncRestartButtons();
     t_syncing = false;
 }
@@ -1535,8 +1587,13 @@ static thread_local winrt::event_token t_lookToken{};
 
 // On with "sidebar"; "off" (Adaptive) also covers `diatweaks set toolbarColor off`.
 // Arc (Windows) URL bar placement turns it on too: Arc's toolbar is the sidebar's color.
+// "Transparent toolbar" is always on while the toolbar is revealed over the page.
+static bool TransparentLocked() {
+    return Engine_TweakOn(L"hideToolbar") && Engine_TweakValue(L"hideToolbar") == L"overlay";
+}
+
 static bool ToolbarSidebar() {
-    return (Engine_TweakOn(L"toolbarColor") && Engine_TweakValue(L"toolbarColor") != L"off") ||
+    return TransparentLocked() || (Engine_TweakOn(L"toolbarColor") && Engine_TweakValue(L"toolbarColor") != L"off") ||
            (Engine_TweakOn(L"arcUrlBar") && Engine_TweakValue(L"arcUrlBar") == L"windows");
 }
 
@@ -1894,11 +1951,56 @@ static void CaptionHoverRestore() {
 
 static bool OnStartPage(const mux::XamlRoot& root);  // (below, with the page clips)
 
+// Adaptive on the start page: Dia's see-through color would stack on the card's own, so the strip goes clear.
+static thread_local std::vector<LookSaved> t_startStrips;
+
+static void RestoreStartStrips() {
+    for (auto& s : t_startStrips)
+        if (auto d = s.el.get()) {
+            if (s.binding) d.as<mux::FrameworkElement>().SetBinding(s.dp, s.binding);
+            else if (s.value) d.SetValue(s.dp, s.value);
+            else d.ClearValue(s.dp);
+        }
+    t_startStrips.clear();
+}
+
+static void ClearStartStrips() {
+    if (!Engine_TweakOn(L"hideToolbar")) return;
+    for (auto h : FindNodes(L"NavigationBarHost")) {
+        auto host = Obj<mux::FrameworkElement>(h);
+        if (!host || !host.XamlRoot() || !muxm::VisualTreeHelper::GetChildrenCount(host) || !OnStartPage(host.XamlRoot()))
+            continue;
+        auto cp = muxm::VisualTreeHelper::GetChild(host, 0);
+        if (!muxm::VisualTreeHelper::GetChildrenCount(cp)) continue;
+        if (auto strip = muxm::VisualTreeHelper::GetChild(cp, 0).try_as<muxc::Panel>()) {
+            LookSaved s;
+            s.el = winrt::make_weak(strip.as<mux::DependencyObject>());
+            s.dp = muxc::Panel::BackgroundProperty();
+            LookRemember(s, strip);
+            t_startStrips.push_back(s);
+            strip.Background(LookClear());
+        }
+    }
+}
+
 static void UpdateToolbarLook() {
+    RestoreStartStrips();  // (put Dia's color back first, so it's never saved or left as our own)
     if (!ToolbarSidebar()) {
         CaptionHoverRestore();
+        t_stripTint = nullptr;  // the sidebar look's tint and rounding must not carry over
+        for (auto h : FindNodes(L"NavigationBarHost"))
+            if (auto host = Obj<mux::DependencyObject>(h); host && muxm::VisualTreeHelper::GetChildrenCount(host)) {
+                auto cp = muxm::VisualTreeHelper::GetChild(host, 0);
+                if (muxm::VisualTreeHelper::GetChildrenCount(cp))
+                    if (auto grid = muxm::VisualTreeHelper::GetChild(cp, 0).try_as<muxc::Grid>())
+                    {
+                        double r = Engine_TweakOn(L"hideToolbar") && !Engine_TweakOn(L"squareCorners") ? 7 : 0;
+                        grid.CornerRadius({r, r, 0, 0});
+                    }
+            }
         if (!t_look.empty() || !t_palette.empty() || !t_fieldHover.empty() || !t_address.empty())
             LookRestoreAll(), PaletteRestoreAll(), t_lookText = nullptr, Log("toolbar color: adaptive");
+        ClearStartStrips();
         return;
     }
     auto text = SidebarTextBrush();
@@ -8846,6 +8948,8 @@ static void FindCaptions() {
 }
 
 // Show or hide one window's buttons; `animate` slides them up and down along with the toolbar.
+static float CaptionGap(const mux::FrameworkElement& fe, float& right);  // (below, with the toolbar's offsets)
+
 static void SetCaptionHidden(CaptionState& c, bool hide, bool animate) {
     auto fe = c.grid.get();
     if (!fe || c.hidden == hide) return;
@@ -8854,6 +8958,36 @@ static void SetCaptionHidden(CaptionState& c, bool hide, bool animate) {
         auto visual = winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(fe);
         winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::SetIsTranslationEnabled(fe, true);
         float away = -(float)(fe.ActualHeight() > 1 ? fe.ActualHeight() : 40);
+        // Clip them at the page card's top edge, like the toolbar. The clip moves with the buttons, so its
+        // inset runs the opposite way.
+        float right = 0;
+        float gap = CaptionGap(fe, right);
+        if (gap <= 0)
+            visual.Clip(nullptr);
+        else {
+            auto comp = visual.Compositor();
+            float round = Engine_TweakOn(L"squareCorners") ? 0.0f : 7.0f;
+            auto clip = visual.Clip().try_as<winrt::Microsoft::UI::Composition::RectangleClip>();
+            if (!clip) {
+                clip = comp.CreateRectangleClip();
+                clip.Top(hide ? gap : gap - away);
+                visual.Clip(clip);
+            }
+            clip.Left(0.0f);
+            clip.Right(right);
+            clip.Bottom(1000.0f);
+            clip.TopRightRadius({round, round});
+            float to = hide ? gap - away : gap;
+            if (animate) {
+                auto inset = comp.CreateScalarKeyFrameAnimation();
+                inset.InsertKeyFrame(1.0f, to, comp.CreateCubicBezierEasingFunction({0.215f, 0.61f}, {0.355f, 1.0f}));
+                inset.Duration(std::chrono::milliseconds(200));
+                clip.StartAnimation(L"Top", inset);
+            } else {
+                clip.StopAnimation(L"Top");
+                clip.Top(to);
+            }
+        }
         if (animate) {
             auto comp = visual.Compositor();
             auto slide = comp.CreateScalarKeyFrameAnimation();
@@ -9381,7 +9515,15 @@ struct RoundKey {
 static thread_local std::map<HWND, RoundKey> t_pageClipRound;  // the rounding last applied along with the cuts
 static void UpdatePageTopCorners();
 
-static bool TopRoundWanted() { return ToolbarSidebar() && !Engine_TweakOn(L"squareCorners"); }
+// Sidebar color: always. Adaptive: only while the toolbar is away (a shown one has the rounded corners).
+static bool TopRoundWanted() {
+    if (Engine_TweakOn(L"squareCorners")) return false;
+    if (ToolbarSidebar()) return true;
+    if (!Engine_TweakOn(L"hideToolbar")) return false;
+    for (auto& [hnd, a] : t_bars)
+        if (a.managed && a.offset > -BarHeight(a) + 0.5) return false;
+    return true;
+}
 
 // The corner radius in pixels for a page window (Dia's 7 DIP), or 0 when the corners stay square.
 static int TopRoundRadius(HWND page) {
@@ -9437,11 +9579,35 @@ static bool OnStartPage(const mux::XamlRoot& root) {
     return win && (Ui_State(L"newTab") || StartCardShown(root) || NoPageWindow(win));
 }
 
+// How far below a window button's resting top the page card starts (0: nothing to clip at).
+static float CaptionGap(const mux::FrameworkElement& fe, float& right) {
+    if (!Engine_TweakOn(L"hideToolbar")) return 0;
+    auto parent = muxm::VisualTreeHelper::GetParent(fe).try_as<mux::UIElement>();
+    if (!parent) return 0;
+    for (auto& [hnd, a] : t_bars) {
+        auto g = a.group.get();
+        if (!a.managed || !g || g.XamlRoot() != fe.XamlRoot()) continue;
+        double y = g.TransformToVisual(nullptr).TransformPoint({0, 0}).Y;
+        double card = a.overlay ? y + BarHeight(a) : y - a.offset;
+        auto base = parent.TransformToVisual(nullptr).TransformPoint({0, 0});
+        double rest = base.Y + fe.ActualOffset().y;
+        right = (float)fe.ActualWidth();
+        for (auto h : FindNodes(L"SharedSurface"))
+            if (auto surf = Obj<mux::FrameworkElement>(h); surf && surf.XamlRoot() == fe.XamlRoot() && surf.ActualWidth() >= 1) {
+                double edge = surf.TransformToVisual(nullptr).TransformPoint({0, 0}).X + surf.ActualWidth();
+                right = (float)(std::min)((double)right, edge - (base.X + fe.ActualOffset().x));
+            }
+        return (float)(std::max)(0.0, card - rest);
+    }
+    return 0;
+}
+
 static void UpdateStartPageClips() {
     using winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview;
     for (auto& w : t_xamlClips)
         if (auto el = w.get()) ElementCompositionPreview::GetElementVisual(el).Clip(nullptr);
     t_xamlClips.clear();
+    if (!ToolbarSidebar()) return;  // Adaptive: the start page keeps Dia's own layers behind the toolbar
     for (auto& [hnd, a] : t_bars) {
         if (!a.managed || !a.overlay) continue;
         auto g = a.group.get();
