@@ -1565,7 +1565,11 @@ static mux::DependencyProperty LookForegroundDp(const mux::DependencyObject& d) 
     return nullptr;
 }
 
+// Over the page, only the bare window material is behind the strip: it needs the profile's tint itself.
+static thread_local muxm::Brush t_stripTint{nullptr};
+
 static muxm::Brush LookWant(const mux::DependencyProperty& dp) {
+    if (dp == muxc::Panel::BackgroundProperty() && t_stripTint) return t_stripTint;  // (the strip)
     if (dp == muxc::Panel::BackgroundProperty() || dp == muxc::Border::BackgroundProperty()) return LookClear();
     return t_lookText;  // foregrounds and icon fills
 }
@@ -1859,8 +1863,38 @@ static void LookWalk(const mux::DependencyObject& d, int depth) {
     for (int i = 0; i < n; i++) LookWalk(muxm::VisualTreeHelper::GetChild(d, i), depth + 1);
 }
 
+// Minimize and Restore keep the site's hover color (Adaptive's) when the toolbar takes the sidebar's.
+static const wchar_t* const kCaptionHoverKeys[] = {L"ButtonBackgroundPointerOver", L"ButtonBackgroundPressed"};
+
+static void CaptionHover(const mux::FrameworkElement& strip) {
+    muxm::SolidColorBrush site{nullptr};
+    for (auto const& kv : strip.Resources()) {
+        auto key = kv.Key().try_as<wf::IReference<winrt::hstring>>();
+        auto b = kv.Value().try_as<muxm::SolidColorBrush>();
+        if (!key || !b || key.Value() != L"ButtonBackgroundPointerOver") continue;
+        auto it = t_palette.find(winrt::get_abi(b));
+        if (it != t_palette.end()) site = muxm::SolidColorBrush(it->second.dia);  // Dia's own color for the site
+    }
+    if (!site) return;
+    for (auto name : {L"MinimizeButton", L"MaximizeButton"})
+        for (auto h : FindNodes(name))
+            if (auto btn = Obj<muxc::Button>(h))
+                for (auto k : kCaptionHoverKeys) btn.Resources().Insert(winrt::box_value(winrt::hstring(k)), site);
+}
+
+static void CaptionHoverRestore() {
+    for (auto name : {L"MinimizeButton", L"MaximizeButton"})
+        for (auto h : FindNodes(name))
+            if (auto btn = Obj<muxc::Button>(h))
+                for (auto k : kCaptionHoverKeys) {
+                    auto key = winrt::box_value(winrt::hstring(k));
+                    if (btn.Resources().HasKey(key)) btn.Resources().Remove(key);
+                }
+}
+
 static void UpdateToolbarLook() {
     if (!ToolbarSidebar()) {
+        CaptionHoverRestore();
         if (!t_look.empty() || !t_palette.empty() || !t_fieldHover.empty() || !t_address.empty())
             LookRestoreAll(), PaletteRestoreAll(), t_lookText = nullptr, Log("toolbar color: adaptive");
         return;
@@ -1874,6 +1908,11 @@ static void UpdateToolbarLook() {
             if (auto d = s.el.get(); d && LookWant(s.dp) == text) d.SetValue(s.dp, text);
         if (first) Log("toolbar color: sidebar");
     }
+    // The tint Dia lays over the material in the floating sidebar.
+    t_stripTint = nullptr;
+    if (Engine_TweakOn(L"hideToolbar") && Engine_TweakValue(L"hideToolbar") == L"overlay")
+        for (auto h : FindNodes(L"SidebarFloatingTint"))
+            if (auto b = Obj<muxc::Border>(h); b && b.Background()) t_stripTint = b.Background();
     for (auto h : FindNodes(L"NavigationBarHost")) {
         auto host = Obj<mux::DependencyObject>(h);
         if (!host || !muxm::VisualTreeHelper::GetChildrenCount(host)) continue;
@@ -1883,6 +1922,12 @@ static void UpdateToolbarLook() {
             if (auto strip = muxm::VisualTreeHelper::GetChild(cp, 0).try_as<muxc::Panel>()) {
                 LookOverride(strip, muxc::Panel::BackgroundProperty());
                 LookPalette(strip);
+                // The tint follows the page card's rounded top, or it doubles up with Dia's own at the corners.
+                if (auto grid = strip.try_as<muxc::Grid>()) {
+                    double r = t_stripTint && !Engine_TweakOn(L"squareCorners") ? 7 : 0;
+                    grid.CornerRadius({r, r, 0, 0});
+                }
+                if (strip.ActualWidth() > 0) CaptionHover(strip);  // (the tab on screen)
             }
         LookWalk(host, 0);
         // The thin line along the toolbar's bottom edge: with the toolbar hidden it pokes in at the top of
@@ -9097,6 +9142,15 @@ static double BarHeight(BarAnim& a) {
 static void ApplyOffset(BarAnim& a, double h, bool settled) {
     auto g = a.group.get();
     if (!g) return;
+    // The toolbar comes out of the page's top edge, not the window's: cut off what's still above it.
+    if (auto b = a.bar.get()) {
+        if (a.offset < -0.5 && b.ActualWidth() >= 1) {
+            muxm::RectangleGeometry clip;
+            clip.Rect({0.0f, (float)-a.offset, (float)b.ActualWidth(), (float)(std::max)(0.0, h + a.offset)});
+            b.Clip(clip);
+        } else if (b.Clip())
+            b.Clip(nullptr);
+    }
     if (a.overlay) {
         mux::Thickness m{a.saved.Left, a.saved.Top - h, a.saved.Right, a.saved.Bottom};
         auto cur = g.Margin();
@@ -9292,7 +9346,10 @@ static void UpdateHiddenToolbar() {
         a.animating = true;
         a.gpu = !a.overlay && Ui_State(L"newTab");
         if (!want || a.gpu) ApplyOffset(a, h, false);  // grow the page once up front; then it only moves
-        if (a.gpu) SetTranslation(group, (float)(target - a.from), true, kSlideMs);
+        if (a.gpu) {
+            if (barEl) barEl.Clip(nullptr);  // (no per-frame offsets here to move a clip along with)
+            SetTranslation(group, (float)(target - a.from), true, kSlideMs);
+        }
         EnsureRendering(true);
     }
     for (auto it = t_bars.begin(); it != t_bars.end();)
@@ -9343,7 +9400,54 @@ static void UnclipPage(HWND w) {
     if (IsWindow(w)) SetWindowRgn(w, nullptr, TRUE);
 }
 
+// Over the page on the start page: Dia draws that page in XAML, so there's no page window to cut. Clip
+// the layers behind the toolbar instead, with the same rounded corners under it.
+static thread_local std::vector<winrt::weak_ref<mux::UIElement>> t_xamlClips;
+
+static void UpdateStartPageClips() {
+    using winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview;
+    for (auto& w : t_xamlClips)
+        if (auto el = w.get()) ElementCompositionPreview::GetElementVisual(el).Clip(nullptr);
+    t_xamlClips.clear();
+    if (!Ui_State(L"newTab")) return;
+    for (auto& [hnd, a] : t_bars) {
+        if (!a.managed || !a.overlay) continue;
+        auto g = a.group.get();
+        auto bar = a.bar.get();
+        if (!g || !bar || !g.XamlRoot()) continue;
+        double h = BarHeight(a), shown = a.offset + h;
+        if (shown < 0.5) continue;
+        double cutY = g.TransformToVisual(nullptr).TransformPoint({0, 0}).Y + h + shown;  // (root coordinates)
+        double width = bar.ActualWidth();
+        float rad = TopRoundWanted() ? 7.0f : 0.0f;
+        auto clip = [&](const mux::DependencyObject& d) {
+            auto fe = d.try_as<mux::FrameworkElement>();
+            if (!fe || fe.ActualWidth() < 1) return;
+            float top = (float)(cutY - fe.TransformToVisual(nullptr).TransformPoint({0, 0}).Y);
+            if (top < 0.5f) return;
+            float r = std::abs(fe.ActualWidth() - width) <= 8 ? rad : 0.0f;
+            auto v = ElementCompositionPreview::GetElementVisual(fe);
+            v.Clip(v.Compositor().CreateRectangleClip(0.0f, top, (float)fe.ActualWidth(), (float)fe.ActualHeight(), {r, r},
+                                                      {r, r}, {0.0f, 0.0f}, {0.0f, 0.0f}));
+            t_xamlClips.push_back(winrt::make_weak(fe.as<mux::UIElement>()));
+        };
+        // Everything beside the toolbar's branch, up to the page container...
+        for (mux::DependencyObject d = bar; d && d != g.as<mux::DependencyObject>();) {
+            auto parent = muxm::VisualTreeHelper::GetParent(d);
+            if (!parent) break;
+            int n = muxm::VisualTreeHelper::GetChildrenCount(parent);
+            for (int i = 0; i < n; i++)
+                if (auto c = muxm::VisualTreeHelper::GetChild(parent, i); c != d) clip(c);
+            d = parent;
+        }
+        // ...and the card behind it.
+        for (auto h2 : FindNodes(L"SharedSurface"))
+            if (auto surf = Obj<mux::FrameworkElement>(h2); surf && surf.XamlRoot() == g.XamlRoot()) clip(surf);
+    }
+}
+
 static void UpdatePageClips() {
+    UpdateStartPageClips();
     // Where each window's overlaid toolbars are now, in screen pixels.
     std::map<HWND, std::vector<RECT>> bars;
     for (auto& [hnd, a] : t_bars) {
@@ -9431,6 +9535,14 @@ static void UpdatePageClips() {
         }
         // Everything (the window can grow) but the toolbar; the top corners rounded when they should be.
         HRGN rgn = rad ? RoundedPageRgn(width, height, rad) : CreateRectRgn(-32768, -32768, 32767, 32767);
+        // Rounded: the corners move down with the toolbar, so they're the page's, just under it.
+        LONG under = 0;
+        for (auto& r : cut)
+            if (r.top <= 0 && r.left <= 2 && r.right >= width - 2) under = (std::max)(under, r.bottom);
+        if (rad && under > 0) {
+            DeleteObject(rgn);
+            rgn = CreateRoundRectRgn(0, under, width + 1, height + 1 + 2 * rad, 2 * rad, 2 * rad);
+        }
         for (auto& r : cut) {
             HRGN hole = CreateRectRgnIndirect(&r);
             CombineRgn(rgn, rgn, hole, RGN_DIFF);

@@ -653,6 +653,22 @@ static std::atomic<DWORD> g_hoverThread{0};  // UI thread that owns the main win
 static std::atomic<HWND> g_pingWnd{nullptr};
 static const UINT WM_DT_HOVER = WM_APP + 0x3a1;
 
+// The left edge (screen pixels) of the web page in a Dia window, so the docked sidebar's top doesn't count
+// as the page's. LONG_MIN when there's no page window to go by (the start page is all XAML).
+static LONG PageLeft(HWND root) {
+    LONG left = LONG_MIN;
+    for (HWND w = FindWindowExW(root, nullptr, L"Chrome_WidgetWin_1", nullptr); w;
+         w = FindWindowExW(root, w, L"Chrome_WidgetWin_1", nullptr)) {
+        RECT r;
+        UINT dpi = GetDpiForWindow(root);
+        if (!IsWindowVisible(w) || !GetWindowRect(w, &r) || r.right - r.left < MulDiv(400, dpi, 96) ||
+            r.bottom - r.top < MulDiv(300, dpi, 96))
+            continue;
+        if (left == LONG_MIN || r.left < left) left = r.left;
+    }
+    return left;
+}
+
 // True while the pointer sits at the top edge of a Dia window owned by `uiThread`. Once shown, it
 // stays true until the pointer moves below the toolbar, so the toolbar can be used.
 static bool PointerAtTop(DWORD uiThread, bool shown) {
@@ -674,6 +690,7 @@ static bool PointerAtTop(DWORD uiThread, bool shown) {
     // A button held (dragging the window, a tab, a selection): never starts showing the toolbar, or
     // moving the window by its top would bring it down. (Already shown, it stays while you're on it.)
     if (!shown && (GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) & 0x8000)) return false;
+    if (!shown && pt.x < PageLeft(root)) return false;  // only the page's top brings it down
     POINT origin{0, 0};
     ClientToScreen(root, &origin);
     UINT dpi = GetDpiForWindow(root);
