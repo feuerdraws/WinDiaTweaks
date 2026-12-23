@@ -713,10 +713,25 @@ static mux::FrameworkElement ExpanderRow(const TweakInfo& t, const std::vector<T
                      L"ExpanderContentBorderBrush"})
         ex.Resources().Insert(box_value(key), clear);
     // Line the header up with the plain rows (no extra left padding), and keep the arrow close to the switch.
-    ex.Resources().Insert(box_value(L"ExpanderHeaderPadding"), box_value(mux::Thickness{0, 0, 0, 0}));
     ex.Resources().Insert(box_value(L"ExpanderChevronMargin"), box_value(mux::Thickness{2, 0, 8, 0}));
     auto header = Row(t).as<muxc::Grid>();
     header.Padding({12, 8, 0, 8});
+    header.Margin({-16, 0, 0, 0});  // (the header button's own left padding can't be overridden)
+    // The whole header is one button, so Dia lights the arrow from anywhere on it. Give its hover color a
+    // brush that stays clear until the pointer is on the arrow itself.
+    muxm::SolidColorBrush arrow(Rgba(0, 0, 0, 0));
+    ex.Resources().Insert(box_value(L"ExpanderChevronPointerOverBackground"), arrow);
+    ex.Resources().Insert(box_value(L"ExpanderChevronPressedBackground"), arrow);
+    ex.Loaded([arrow](wf::IInspectable const& s, auto&&) {
+        auto found = FindVisual(s.as<mux::DependencyObject>(), [](const mux::DependencyObject& d) {
+            auto fe = d.try_as<mux::FrameworkElement>();
+            return fe && fe.Name() == L"ExpandCollapseChevronBorder";
+        });
+        auto chevron = found ? found.try_as<mux::UIElement>() : nullptr;
+        if (!chevron) return;
+        chevron.PointerEntered([arrow](auto&&, auto&&) { arrow.Color(Rgba(0xff, 0xff, 0xff, 0x0f)); });
+        chevron.PointerExited([arrow](auto&&, auto&&) { arrow.Color(Rgba(0, 0, 0, 0)); });
+    });
     ex.Header(header);
     muxc::StackPanel inner;
     inner.Margin({28, 0, 0, 0});
